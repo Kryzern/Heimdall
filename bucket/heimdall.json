@@ -1,5 +1,5 @@
 {
-    "version": "1.0.7",
+    "version": "1.0.8",
     "description": "A fast, lightweight, glassy launcher and file searcher for Windows",
     "homepage": "https://github.com/Kryzern/Heimdall",
     "license": "MIT",
@@ -10,8 +10,8 @@
     ],
     "architecture": {
         "64bit": {
-            "url": "https://github.com/Kryzern/Heimdall/releases/download/v1.0.7/Heimdall-1.0.7-x64.zip",
-            "hash": "bd970a9a7d6980e8b7697caf50d3a848d4df3bdb1b017bd7b47d6f4e675247c7"
+            "url": "https://github.com/Kryzern/Heimdall/releases/download/v1.0.8/Heimdall-1.0.8-x64.zip",
+            "hash": "6e1ef8654140eada52740e1db02fa812d0c25da5629ded91e0eb1f3dc6db50ec"
         }
     },
     "shortcuts": [
