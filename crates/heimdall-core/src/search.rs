@@ -37,6 +37,7 @@ pub struct Results {
 type Candidates = Arc<Vec<Vec<u32>>>;
 
 struct Cache {
+    used: Instant,
     primary: Vec<u8>,
     gens: Vec<u64>,
     cands: Candidates,
@@ -58,6 +59,15 @@ struct Scored {
 impl Searcher {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drop the last query's candidate list (it can be tens of MB for a
+    /// one-letter query) once nobody has searched for `idle`.
+    pub fn forget_if_idle(&self, idle: std::time::Duration) {
+        let mut g = self.cache.lock().unwrap();
+        if g.as_ref().is_some_and(|c| c.used.elapsed() >= idle) {
+            *g = None;
+        }
     }
 
     pub fn search(&self, vols: &[Volume], q: &Query, limit: usize) -> Results {
@@ -153,7 +163,12 @@ impl Searcher {
         };
 
         let cands: Candidates = match prev {
-            Some((p, c)) if p == primary => return c,
+            Some((p, c)) if p == primary => {
+                if let Some(c) = self.cache.lock().unwrap().as_mut() {
+                    c.used = Instant::now();
+                }
+                return c;
+            }
             Some((_, c)) => {
                 // Narrowing: every match of "repor" is a match of "repo".
                 let f = Finder::new(primary);
@@ -176,7 +191,7 @@ impl Searcher {
             }
         };
 
-        *self.cache.lock().unwrap() = Some(Cache { primary: primary.to_vec(), gens, cands: cands.clone() });
+        *self.cache.lock().unwrap() = Some(Cache { used: Instant::now(), primary: primary.to_vec(), gens, cands: cands.clone() });
         cands
     }
 }

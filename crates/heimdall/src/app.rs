@@ -1054,18 +1054,16 @@ impl App {
             Action::Open(target) => {
                 if ctrl && shift {
                     let t = it.path.as_deref().unwrap_or(target);
-                    actions::open(t, true);
+                    actions::open_async(t, true);
                 } else if ctrl {
                     if let Some(p) = it.path.as_deref() {
                         actions::reveal(p);
                     }
-                } else if !actions::open(target, false) {
-                    return;
+                } else {
+                    actions::open_async(target, false);
                 }
             }
-            Action::Url(u) => {
-                actions::open(u, false);
-            }
+            Action::Url(u) => actions::open_async(u, false),
             Action::Copy(s) => actions::copy_text(self.hwnd, s),
             Action::System(c) => {
                 self.hide();
@@ -1447,7 +1445,7 @@ impl App {
             }
             Act::Admin => {
                 if let Some(t) = &target {
-                    actions::open(t, true);
+                    actions::open_async(t, true);
                     self.history.record(&q, it);
                     self.hide();
                 }

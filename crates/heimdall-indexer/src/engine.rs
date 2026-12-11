@@ -47,9 +47,16 @@ impl Engine {
         let e = engine.clone();
         std::thread::Builder::new()
             .name("saver".into())
-            .spawn(move || loop {
-                std::thread::sleep(SAVE_EVERY);
-                e.save_if_dirty();
+            .spawn(move || {
+                let mut last_save = Instant::now();
+                loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    e.searcher.forget_if_idle(Duration::from_secs(60));
+                    if last_save.elapsed() >= SAVE_EVERY {
+                        last_save = Instant::now();
+                        e.save_if_dirty();
+                    }
+                }
             })
             .ok();
         engine

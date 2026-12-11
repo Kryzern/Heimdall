@@ -7,7 +7,9 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"HMDL";
-const VERSION: u32 = 1;
+// 2: indexes built before 1.0.8 can hold entries under folders that no
+// longer exist (missed hard-link changes), so they're rebuilt once.
+const VERSION: u32 = 2;
 
 fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }

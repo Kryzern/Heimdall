@@ -12,6 +12,38 @@ use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Launch without blocking the UI thread. ShellExecute returns only once the
+/// target has started (Steam's shortcut takes seconds), so it runs on its own
+/// thread; Windows shows its own error if the target can't be opened.
+/// Call it while Heimdall still has the foreground, before hiding.
+pub fn open_async(target: &str, admin: bool) {
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::{Mutex, OnceLock};
+    static LAUNCHER: OnceLock<Mutex<Sender<(String, bool)>>> = OnceLock::new();
+    // Hand our foreground rights to whatever gets launched; once our window
+    // hides we lose them and the new window could open behind.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX).ok() };
+    let tx = LAUNCHER.get_or_init(|| {
+        let (tx, rx) = channel::<(String, bool)>();
+        std::thread::Builder::new()
+            .name("launch".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::*;
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok().ok() };
+                for (t, admin) in rx {
+                    if !open(&t, admin) {
+                        crate::log(format!("open failed: {t}"));
+                    }
+                }
+            })
+            .ok();
+        Mutex::new(tx)
+    });
+    if tx.lock().unwrap().send((target.to_string(), admin)).is_err() {
+        open(target, admin);
+    }
+}
+
 pub fn open(target: &str, admin: bool) -> bool {
     let verb = if admin { w!("runas") } else { w!("open") };
     let r = unsafe { ShellExecuteW(None, verb, &HSTRING::from(target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
