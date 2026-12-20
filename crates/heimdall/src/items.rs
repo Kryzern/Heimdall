@@ -111,6 +111,10 @@ pub enum Action {
     Insert(String),
     /// Append this text to the notes file.
     Note(String),
+    /// Save a shortcut: (word, target).
+    AddShortcut(String, String),
+    /// Forget the shortcut with this word.
+    RemoveShortcut(String),
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +169,8 @@ impl Item {
             Action::System(_) | Action::Heimdall(_) => "Run",
             Action::Insert(_) => "Use",
             Action::Note(_) => "Save",
+            Action::AddShortcut(..) => "Add",
+            Action::RemoveShortcut(_) => "Remove",
             Action::Open(_) => match self.kind {
                 Kind::App => "Launch",
                 _ => "Open",

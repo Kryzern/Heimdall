@@ -106,6 +106,29 @@ pub fn instant(q: &str, ctx: &Ctx, own: HWND) -> (Vec<Item>, bool) {
     }
     let q = q.trim();
 
+    // `shortcut insta instagram.com` saves a shortcut; `shortcut` lists them.
+    let (first, rest) = q.split_once(' ').unwrap_or((q, ""));
+    if first.eq_ignore_ascii_case("shortcut") || first.eq_ignore_ascii_case("alias") {
+        shortcut_command(rest.trim(), ctx.cfg, &mut out);
+        return (out, false);
+    }
+
+    // Shortcuts: the word, or the start of it, puts its target first.
+    let ql = q.to_lowercase();
+    for sc in &ctx.cfg.shortcuts {
+        let k = sc.key.to_lowercase();
+        let score = if k == ql {
+            20_000
+        } else if !ql.contains(' ') && k.starts_with(&ql) {
+            9_000 - (k.len() - ql.len()).min(500) as i32
+        } else {
+            continue;
+        };
+        let mut it = shortcut_item(sc);
+        it.score = score;
+        out.push(it);
+    }
+
     // Base64: `b64 text` encodes, `b64d text` decodes.
     if let Some((key, rest)) = q.split_once(' ') {
         let rest = rest.trim();
@@ -467,6 +490,7 @@ fn tips() -> Vec<Item> {
         ("2 * (3 + 4)", "Calculator; Enter copies the answer", G_CALC, ""),
         ("b64 hello", "Base64 encode; b64d decodes. Enter copies it", G_CODE, "b64 "),
         ("note buy milk", "Add a line to your notes file (notes in the config)", G_NOTE, "note "),
+        ("shortcut insta instagram.com", "Make a word open a site, file, folder or app; shortcut lists them", G_TIP, "shortcut "),
     ];
     let mut out: Vec<Item> = rows
         .iter()
@@ -537,6 +561,19 @@ pub fn settings(q: &str, cfg: &Config, recording: bool, notice: Option<&str>, ha
         )
         .with_key("set:clear");
         it.value = if has_recent { "Clear".into() } else { "Empty".into() };
+        out.push(it);
+    }
+    let sc = "Shortcuts";
+    if q.trim().is_empty() || fuzzy_words(q, &Target::new(sc)).is_some() {
+        let mut it = Item::new(
+            sc,
+            "Words that open a site, file or app, like insta for Instagram. Enter to see and add them",
+            Kind::Setting,
+            Icon::Glyph(G_TIP),
+            Action::Insert("shortcut ".into()),
+        )
+        .with_key("set:shortcuts");
+        it.value = cfg.shortcuts.len().to_string();
         out.push(it);
     }
     let edit = "Open config file";
@@ -727,4 +764,164 @@ mod tests {
 /// The web search offered under every search: `default_web`, else the first.
 pub fn default_web(cfg: &Config) -> Option<&crate::config::WebSearch> {
     cfg.web.iter().find(|w| w.key.eq_ignore_ascii_case(&cfg.default_web)).or_else(|| cfg.web.first())
+}
+
+/// A shortcut's target as a web address, when it is one. `instagram.com`
+/// becomes `https://instagram.com`; paths stay paths.
+pub fn shortcut_url(t: &str) -> Option<String> {
+    let t = t.trim();
+    let lower = t.to_ascii_lowercase();
+    if lower.contains("://") || lower.starts_with("mailto:") {
+        return Some(t.to_string());
+    }
+    let looks_like_host = t.contains('.') && !t.contains('\\') && !t.contains(' ') && !t.starts_with('.');
+    if looks_like_host && !is_path(t) && !std::path::Path::new(t).exists() {
+        return Some(format!("https://{t}"));
+    }
+    None
+}
+
+/// The row for a shortcut: a link, or a file, folder or app with all their actions.
+pub fn shortcut_item(sc: &crate::config::Shortcut) -> Item {
+    let key = format!("s:{}", sc.key.to_lowercase());
+    let target = sc.target.trim().trim_matches('"');
+    if let Some(url) = shortcut_url(target) {
+        let shown = url.split_once("://").map_or(url.as_str(), |(_, r)| r).trim_end_matches('/');
+        let title = format!("Open {shown}");
+        return Item::new(title, format!("Shortcut \u{201C}{}\u{201D}  \u{00B7}  {url}", sc.key), Kind::Web, Icon::Glyph(G_GLOBE), Action::Url(url.clone()))
+            .with_key(key);
+    }
+    let path = target.to_string();
+    let lower = path.to_ascii_lowercase();
+    let kind = if std::path::Path::new(&path).is_dir() {
+        Kind::Folder
+    } else if [".exe", ".lnk", ".appref-ms", ".bat", ".cmd"].iter().any(|e| lower.ends_with(e)) {
+        Kind::App
+    } else {
+        Kind::File
+    };
+    let name = platform::file_name(&path);
+    let title = format!("Open {}", if name.is_empty() { path.as_str() } else { name });
+    let mut it = Item::new(title, format!("Shortcut \u{201C}{}\u{201D}  \u{00B7}  {}", sc.key, pretty_path(&path)), kind, Icon::Shell(path.clone()), Action::Open(path.clone()))
+        .with_key(key);
+    it.path = Some(path);
+    it
+}
+
+/// `shortcut`, `shortcut insta` and `shortcut insta instagram.com`.
+fn shortcut_command(args: &str, cfg: &Config, out: &mut Vec<Item>) {
+    let (key, target) = args.split_once(' ').map(|(k, t)| (k.trim(), t.trim())).unwrap_or((args, ""));
+    let existing = cfg.shortcuts.iter().find(|s| s.key.eq_ignore_ascii_case(key));
+    if key.is_empty() {
+        let mut hint = Item::new(
+            "Add a shortcut",
+            "Type shortcut, a word, then a site or a path: shortcut insta instagram.com",
+            Kind::Command,
+            Icon::Glyph(G_TIP),
+            Action::Insert("shortcut ".into()),
+        );
+        hint.score = 1_000_000;
+        out.push(hint);
+        for (i, sc) in cfg.shortcuts.iter().enumerate() {
+            let mut it = shortcut_item(sc);
+            it.score = 1000 - i as i32;
+            out.push(it);
+        }
+        return;
+    }
+    if target.is_empty() {
+        let mut it = match existing {
+            Some(sc) => {
+                let mut it = shortcut_item(sc);
+                it.score = 2;
+                out.push(it);
+                Item::new(
+                    format!("Remove shortcut \u{201C}{}\u{201D}", sc.key),
+                    format!("Or type what it should open instead after {}", sc.key),
+                    Kind::Command,
+                    Icon::Glyph(G_TIP),
+                    Action::RemoveShortcut(sc.key.clone()),
+                )
+            }
+            None => Item::new(
+                format!("What should \u{201C}{key}\u{201D} open?"),
+                "Type a site (instagram.com) or a file, folder or app path after it",
+                Kind::Command,
+                Icon::Glyph(G_TIP),
+                Action::Insert(format!("shortcut {key} ")),
+            ),
+        };
+        it.score = 1;
+        out.push(it);
+        return;
+    }
+    let target = target.trim_matches('"');
+    let what = shortcut_url(target).unwrap_or_else(|| target.to_string());
+    let verb = if existing.is_some() { "Change" } else { "Add" };
+    let mut it = Item::new(
+        format!("{verb} shortcut \u{201C}{key}\u{201D}"),
+        format!("Typing {key} will open {what}"),
+        Kind::Command,
+        Icon::Glyph(G_TIP),
+        Action::AddShortcut(key.to_string(), target.to_string()),
+    );
+    it.score = 1;
+    out.push(it);
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    use crate::config::Shortcut;
+
+    fn sc(key: &str, target: &str) -> Shortcut {
+        Shortcut { key: key.into(), target: target.into() }
+    }
+
+    #[test]
+    fn urls_and_paths() {
+        assert_eq!(shortcut_url("instagram.com").as_deref(), Some("https://instagram.com"));
+        assert_eq!(shortcut_url("https://x.com/a b").as_deref(), Some("https://x.com/a b"));
+        assert_eq!(shortcut_url("www.google.com").as_deref(), Some("https://www.google.com"));
+        assert_eq!(shortcut_url(r"C:\Users\me\notes.txt"), None);
+        assert_eq!(shortcut_url(r"D:\Games"), None);
+    }
+
+    #[test]
+    fn items() {
+        let it = shortcut_item(&sc("insta", "instagram.com"));
+        assert_eq!(it.title, "Open instagram.com");
+        assert!(matches!(it.action, Action::Url(ref u) if u == "https://instagram.com"));
+        assert_eq!(it.key, "s:insta");
+        let it = shortcut_item(&sc("np", r"C:\Windows\notepad.exe"));
+        assert_eq!(it.kind, Kind::App);
+        assert_eq!(it.path.as_deref(), Some(r"C:\Windows\notepad.exe"));
+    }
+
+    #[test]
+    fn command_rows() {
+        let cfg = Config { shortcuts: vec![sc("insta", "instagram.com")], ..Config::default() };
+        let mut out = Vec::new();
+        shortcut_command("gh github.com", &cfg, &mut out);
+        assert!(matches!(out[0].action, Action::AddShortcut(ref k, ref t) if k == "gh" && t == "github.com"));
+        out.clear();
+        shortcut_command("insta", &cfg, &mut out);
+        assert!(out.iter().any(|i| matches!(i.action, Action::RemoveShortcut(ref k) if k == "insta")));
+        out.clear();
+        shortcut_command("", &cfg, &mut out);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn config_round_trip() {
+        let cfg = Config { shortcuts: vec![sc("insta", "https://instagram.com")], ..Config::default() };
+        let text = toml::to_string(&cfg).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.shortcuts.len(), 1);
+        assert_eq!(back.shortcuts[0].key, "insta");
+        // An older config without the new keys still loads, with DuckDuckGo.
+        let old: Config = toml::from_str("hotkey = \"Ctrl+Space\"").unwrap();
+        assert!(old.shortcuts.is_empty());
+        assert_eq!(old.default_web, "ddg");
+    }
 }

@@ -52,7 +52,17 @@ pub struct Config {
     pub tray: bool,
     /// Key of the web search offered as the last row of every search.
     pub default_web: String,
+    /// Words that open a site, file, folder or app: `insta` opens Instagram.
+    pub shortcuts: Vec<Shortcut>,
     pub web: Vec<WebSearch>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Shortcut {
+    /// The word to type.
+    pub key: String,
+    /// A website (`instagram.com`, `https://...`) or a file, folder or app path.
+    pub target: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,6 +100,7 @@ impl Default for Config {
             updates: "off".into(),
             tray: true,
             default_web: "ddg".into(),
+            shortcuts: Vec::new(),
             web: vec![
                 web("g", "Google", "https://www.google.com/search?q={q}"),
                 web("ddg", "DuckDuckGo", "https://duckduckgo.com/?q={q}"),
@@ -124,6 +135,9 @@ const HEADER: &str = "\
 # close_on_copy   close Heimdall after copying a path (Ctrl+C or Copy path)
 # notes        Markdown file that `note ...` appends to, e.g. 'D:\\Vault\\Inbox.md'
 # default_web  key of the web search offered under every search, e.g. \"ddg\" or \"g\"
+# [[shortcuts]] a word that opens a site, file, folder or app, e.g.
+#              key = \"insta\" and target = \"https://instagram.com\".
+#              Or type `shortcut insta instagram.com` in Heimdall.
 # [[web]]      prefix searches: type `g rust lifetimes`
 
 ";

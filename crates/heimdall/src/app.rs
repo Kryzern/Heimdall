@@ -79,6 +79,7 @@ enum Act {
     Kill,
     /// Search the query with the n-th of the configured web searches.
     Web(usize),
+    RemoveShortcut,
 }
 
 /// (action, glyph, label, shortcut hint)
@@ -1206,8 +1207,23 @@ impl App {
             Action::Window(h) => actions::switch_to(*h),
             Action::Heimdall(cmd) => hide = self.internal(*cmd),
             Action::Insert(s) => {
+                // From the settings page too: Shortcuts lists them in search.
+                self.settings_page = false;
                 self.edit.set(s);
                 self.refresh();
+                return;
+            }
+            Action::AddShortcut(key, target) => {
+                self.cfg.shortcuts.retain(|s| !s.key.eq_ignore_ascii_case(key));
+                self.cfg.shortcuts.push(config::Shortcut { key: key.clone(), target: target.clone() });
+                self.save_config();
+                // Show it working: the word now brings up its target.
+                self.edit.set(key);
+                self.refresh();
+                return;
+            }
+            Action::RemoveShortcut(key) => {
+                self.remove_shortcut(key);
                 return;
             }
             Action::Note(text) => {
@@ -1220,12 +1236,19 @@ impl App {
                 }
             }
         }
-        if !matches!(it.action, Action::Window(_) | Action::Heimdall(_) | Action::Note(_)) {
+        if !matches!(it.action, Action::Window(_) | Action::Heimdall(_) | Action::Note(_) | Action::AddShortcut(..) | Action::RemoveShortcut(_)) {
             self.history.record(&q, &it);
         }
         if hide {
             self.hide();
         }
+    }
+
+    fn remove_shortcut(&mut self, key: &str) {
+        self.cfg.shortcuts.retain(|s| !s.key.eq_ignore_ascii_case(key));
+        self.save_config();
+        self.edit.set("shortcut ");
+        self.refresh();
     }
 
     /// Returns whether the window should hide afterwards.
@@ -1543,6 +1566,9 @@ impl App {
                     rows.push(Some((Act::Properties, G_INFO, ("Properties").into(), "Alt+\u{21B5}")));
                 }
             }
+            Action::Url(_) if it.key.starts_with("s:") => {
+                rows.push(Some((Act::Open, G_OPEN, ("Open link").into(), "\u{21B5}")));
+            }
             Action::Url(url) if it.kind == Kind::Web => {
                 rows.push(Some((Act::Open, G_OPEN, ("Search").into(), "\u{21B5}")));
                 // The same query with every other configured search.
@@ -1554,6 +1580,10 @@ impl App {
                 }
             }
             _ => return None,
+        }
+        if it.key.starts_with("s:") {
+            rows.push(None);
+            rows.push(Some((Act::RemoveShortcut, G_KILL, ("Remove shortcut").into(), "")));
         }
         Some(rows)
     }
@@ -1692,6 +1722,11 @@ impl App {
                     let q = web_query(&self.edit.text, &self.cfg);
                     actions::open_async(&w.url.replace("{q}", &actions::url_encode(&q)), false);
                     self.hide();
+                }
+            }
+            Act::RemoveShortcut => {
+                if let Some(key) = it.key.strip_prefix("s:") {
+                    self.remove_shortcut(key);
                 }
             }
             Act::Close => {
