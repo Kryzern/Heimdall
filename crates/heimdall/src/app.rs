@@ -24,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_APP_SHOW: u32 = WM_APP + 2;
 const TIMER_CARET: usize = 2;
+/// Longest the details pane keeps the old row while the new one's preview loads.
+const TIMER_PANE: usize = 3;
 const HOTKEY_ID: i32 = 1;
 
 // Layout, in DIPs.
@@ -264,7 +266,12 @@ pub struct App {
     icon_pending: HashSet<String>,
 
     preview_on: bool,
-    preview: Option<PreviewView>,
+    /// Previews loaded since the window opened, by path.
+    previews: HashMap<String, PreviewView>,
+    /// The row the details pane shows. It stays on the old row until the new
+    /// one's preview is ready, so switching doesn't flash an empty pane.
+    shown: Option<Item>,
+    pane_fade: Spring,
     preview_req: Option<String>,
     /// Action buttons in the details pane as last drawn: (rect, index).
     pane_hits: std::cell::RefCell<Vec<(Rect, usize)>>,
@@ -371,7 +378,9 @@ impl App {
             icons: HashMap::new(),
             icon_pending: HashSet::new(),
             preview_on: false,
-            preview: None,
+            previews: HashMap::new(),
+            shown: None,
+            pane_fade: Spring::new(1.0, 520.0, 1.0),
             preview_req: None,
             pane_hits: Default::default(),
             pane_hover: None,
@@ -616,8 +625,10 @@ impl App {
         if let Some(g) = self.gfx.as_mut() {
             g.set_backdrop(None);
         }
-        self.preview = None;
+        self.previews.clear();
+        self.shown = None;
         self.preview_req = None;
+        unsafe { KillTimer(Some(self.hwnd), TIMER_PANE).ok() };
         self.history.save();
         self.settings_page = false;
         self.thumb_grab = None;
@@ -883,15 +894,21 @@ impl App {
                     self.icons.insert(key, bmp);
                     self.kick();
                 }
-                Done::Preview(p) => {
-                    if self.preview_req.as_deref() != Some(p.path.as_str()) {
-                        continue;
-                    }
+                Done::Preview(mut p) => {
                     let bmp = p
                         .image
                         .as_ref()
                         .and_then(|i| Some((self.gfx.as_ref()?.create_bitmap(&i.px, i.w, i.h)?, i.w, i.h)));
-                    self.preview = Some(PreviewView { data: p, bmp });
+                    // The bitmap holds the pixels now.
+                    p.image = None;
+                    let path = p.path.clone();
+                    if self.previews.len() >= 64 {
+                        self.previews.clear();
+                    }
+                    self.previews.insert(path.clone(), PreviewView { data: p, bmp });
+                    if self.preview_req.as_deref() == Some(path.as_str()) && !self.shown_is_selected() {
+                        self.show_selected();
+                    }
                     self.kick();
                 }
                 Done::Apps(apps, applets) => {
@@ -1091,16 +1108,59 @@ impl App {
         if self.pw.target <= 0.0 {
             return;
         }
-        let path = self.items.get(self.sel).and_then(Self::detail_path);
-        if path == self.preview_req {
+        let Some(it) = self.items.get(self.sel) else {
+            self.shown = None;
+            return;
+        };
+        if self.shown_is_selected() {
             return;
         }
-        self.preview = None;
-        self.preview_req = path.clone();
-        if let Some(p) = path {
-            let px = ((PREVIEW - 40.0) * self.scale) as u32;
-            self.fast.send(Job::Preview { path: p, px });
+        match Self::detail_path(it) {
+            Some(p) if !self.previews.contains_key(&p) => {
+                if self.preview_req.as_deref() != Some(p.as_str()) {
+                    self.preview_req = Some(p.clone());
+                    let px = ((PREVIEW - 40.0) * self.scale) as u32;
+                    self.fast.send(Job::Preview { path: p, px });
+                }
+                if self.shown.is_none() {
+                    self.show_selected();
+                } else {
+                    // Keep the old row up until the preview arrives, briefly.
+                    unsafe { SetTimer(Some(self.hwnd), TIMER_PANE, 150, None) };
+                }
+            }
+            path => {
+                self.preview_req = path;
+                self.show_selected();
+            }
         }
+    }
+
+    /// Is the details pane showing the selected row?
+    fn shown_is_selected(&self) -> bool {
+        match (&self.shown, self.items.get(self.sel)) {
+            (Some(a), Some(b)) => a.key == b.key && a.title == b.title && a.path == b.path,
+            _ => false,
+        }
+    }
+
+    /// Switch the details pane to the selected row, fading it in.
+    fn show_selected(&mut self) {
+        unsafe { KillTimer(Some(self.hwnd), TIMER_PANE).ok() };
+        let had = self.shown.is_some();
+        self.shown = self.items.get(self.sel).cloned();
+        if had && self.cfg.animations {
+            self.pane_fade.snap(0.3);
+            self.pane_fade.target = 1.0;
+        } else {
+            self.pane_fade.snap(1.0);
+        }
+        self.kick();
+    }
+
+    fn shown_preview(&self) -> Option<&PreviewView> {
+        let p = Self::detail_path(self.shown.as_ref()?)?;
+        self.previews.get(&p)
     }
 
     fn toggle_preview(&mut self) {
@@ -2047,7 +2107,7 @@ impl App {
         let dt = self.anim_last.map(|t| (now - t).as_secs_f32()).unwrap_or(1.0 / 120.0).min(1.0 / 30.0);
         let mut moving = false;
         let animate = self.cfg.animations;
-        for s in [&mut self.height, &mut self.sel_y, &mut self.opacity, &mut self.zoom, &mut self.pw, &mut self.menu_fade] {
+        for s in [&mut self.height, &mut self.sel_y, &mut self.opacity, &mut self.zoom, &mut self.pw, &mut self.menu_fade, &mut self.pane_fade] {
             if !animate {
                 s.snap(s.target);
             }
@@ -2123,6 +2183,7 @@ impl App {
             crate::log(format!("render failed: {e}; recreating device"));
             self.gfx = Gfx::new(self.hwnd, self.win.2, self.win.3).ok();
             self.icons.clear();
+            self.previews.clear();
             return;
         }
         self.gfx = Some(gfx);
@@ -2287,7 +2348,9 @@ impl App {
         let th = &self.theme;
         let mut hits = self.pane_hits.borrow_mut();
         hits.clear();
-        let Some(it) = self.items.get(self.sel) else { return };
+        let Some(it) = self.shown.as_ref().or_else(|| self.items.get(self.sel)) else { return };
+        // Buttons only act on what's shown once it's the selected row.
+        let live = self.shown_is_selected();
         let white = |a: f32| Color::rgba(1.0, 1.0, 1.0, a);
         let black = |a: f32| Color::rgba(0.0, 0.0, 0.0, a);
         let top = M + BAR + PAD;
@@ -2299,11 +2362,17 @@ impl App {
         g.stroke_round(card, 14.0 * th.round, rim);
         let cx = card.x + 16.0;
         let cw = card.w - 32.0;
-        let mut y = card.y + 18.0;
+        // Switching rows: the new content fades in and settles into place.
+        let t = self.pane_fade.x.clamp(0.0, 1.0);
+        let fading = t < 0.999;
+        if fading {
+            g.push_opacity(t);
+        }
+        let mut y = card.y + 18.0 + (1.0 - t) * 8.0;
 
         // Icon, or the file's thumbnail when it has one.
         let dpath = Self::detail_path(it);
-        let pv = self.preview.as_ref().filter(|p| dpath.as_deref() == Some(p.data.path.as_str()));
+        let pv = dpath.as_ref().and_then(|p| self.previews.get(p));
         let hero = 72.0;
         let hr = Rect::new(card.x + (card.w - hero) / 2.0, y, hero, hero);
         match pv.and_then(|p| p.bmp.as_ref()) {
@@ -2408,7 +2477,7 @@ impl App {
             }
             let r = Rect::new(card.x + 8.0, y, card.w - 16.0, ACT_ROW);
             let primary = i == 0;
-            let hovered = self.pane_hover == Some(i);
+            let hovered = live && self.pane_hover == Some(i);
             if primary {
                 g.fill_round(r, 8.0 * th.round, th.accent.alpha(if hovered { 1.0 } else { 0.85 }));
             } else if hovered {
@@ -2419,8 +2488,13 @@ impl App {
             g.text(label.as_ref(), &g.fonts.menu, Rect::new(r.x + 40.0, y, r.w - 40.0 - 74.0, ACT_ROW), fg);
             let hint = if primary { "Enter".to_string() } else if i < 9 { format!("Ctrl+{}", i + 1) } else { String::new() };
             g.text(&hint, &g.fonts.hint, Rect::new(r.x + r.w - 82.0, y, 72.0, ACT_ROW), faint);
-            hits.push((r, i));
+            if live {
+                hits.push((r, i));
+            }
             y += ACT_ROW + 2.0;
+        }
+        if fading {
+            g.pop_layer();
         }
         g.pop_clip();
     }
@@ -2432,7 +2506,7 @@ impl App {
         g.vline(x0, top + 14.0, top + h - 14.0, th.line);
         let x = x0 + 20.0;
         let cw = PREVIEW - 40.0;
-        let Some(pv) = &self.preview else {
+        let Some(pv) = self.shown_preview() else {
             let msg = if self.preview_req.is_some() { "" } else { "No preview" };
             g.text(msg, &g.fonts.hint, Rect::new(x, top, cw, h), th.faint);
             g.pop_clip();
@@ -2562,6 +2636,13 @@ impl App {
             WM_ACTIVATE => {
                 if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && self.visible && !self.dragging {
                     self.hide();
+                }
+            }
+            WM_TIMER if wp.0 == TIMER_PANE => {
+                if self.shown_is_selected() {
+                    unsafe { KillTimer(Some(self.hwnd), TIMER_PANE).ok() };
+                } else {
+                    self.show_selected();
                 }
             }
             WM_TIMER if wp.0 == TIMER_CARET => {
