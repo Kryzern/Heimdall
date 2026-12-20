@@ -185,7 +185,7 @@ pub fn instant(q: &str, ctx: &Ctx, own: HWND) -> (Vec<Item>, bool) {
     }
 
     // Always offer a web search as the last resort.
-    if let Some(w) = ctx.cfg.web.first() {
+    if let Some(w) = default_web(ctx.cfg) {
         let mut it = Item::new(
             format!("Search {} for \u{201C}{q}\u{201D}", w.name),
             "",
@@ -722,4 +722,9 @@ mod tests {
         assert!(!files);
         assert!(matches!(&rows[0].action, Action::Note(t) if t == "call the dentist"));
     }
+}
+
+/// The web search offered under every search: `default_web`, else the first.
+pub fn default_web(cfg: &Config) -> Option<&crate::config::WebSearch> {
+    cfg.web.iter().find(|w| w.key.eq_ignore_ascii_case(&cfg.default_web)).or_else(|| cfg.web.first())
 }

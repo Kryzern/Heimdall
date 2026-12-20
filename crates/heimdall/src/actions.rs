@@ -203,3 +203,49 @@ pub fn url_encode(s: &str) -> String {
     }
     out
 }
+
+/// Open Windows Terminal (or PowerShell) in a folder.
+pub fn terminal_async(dir: &str) {
+    // A trailing backslash would escape the closing quote: "C:\" -> "C:\."
+    let mut d = dir.to_string();
+    if d.ends_with('\\') {
+        d.push('.');
+    }
+    run_async(Box::new(move || {
+        let args = format!("-d \"{d}\"");
+        let r = unsafe { ShellExecuteW(None, w!("open"), w!("wt.exe"), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL) };
+        if r.0 as usize <= 32 {
+            unsafe { ShellExecuteW(None, w!("open"), w!("powershell.exe"), PCWSTR::null(), &HSTRING::from(d.as_str()), SW_SHOWNORMAL) };
+        }
+    }));
+}
+
+/// Put the file itself on the clipboard, to paste in Explorer or a chat app.
+pub fn copy_file(path: &str) -> bool {
+    use windows::Win32::System::Ole::{OleFlushClipboard, OleSetClipboard};
+    unsafe {
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path), None) else {
+            return false;
+        };
+        let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else {
+            return false;
+        };
+        OleSetClipboard(&data).is_ok() && OleFlushClipboard().is_ok()
+    }
+}
+
+/// End the program that owns a window.
+pub fn kill_window_process(hwnd: isize) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
+        let ok = TerminateProcess(h, 1).is_ok();
+        CloseHandle(h).ok();
+        ok
+    }
+}

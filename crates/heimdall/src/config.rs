@@ -50,6 +50,8 @@ pub struct Config {
     pub updates: String,
     /// Show an icon in the notification area.
     pub tray: bool,
+    /// Key of the web search offered as the last row of every search.
+    pub default_web: String,
     pub web: Vec<WebSearch>,
 }
 
@@ -75,7 +77,7 @@ impl Default for Config {
             corners: "round".into(),
             animations: true,
             exclude: Vec::new(),
-            width: 680.0,
+            width: 860.0,
             max_results: 8,
             max_recent: 8,
             show_recent: true,
@@ -83,8 +85,11 @@ impl Default for Config {
             close_on_copy: false,
             notes: String::new(),
             start_with_windows: true,
-            updates: "auto".into(),
+            // This build is a fork: automatic updates would install the official
+            // build over it.
+            updates: "off".into(),
             tray: true,
+            default_web: "ddg".into(),
             web: vec![
                 web("g", "Google", "https://www.google.com/search?q={q}"),
                 web("ddg", "DuckDuckGo", "https://duckduckgo.com/?q={q}"),
@@ -118,6 +123,7 @@ const HEADER: &str = "\
 # clear_on_close  open with an empty search box instead of the last search
 # close_on_copy   close Heimdall after copying a path (Ctrl+C or Copy path)
 # notes        Markdown file that `note ...` appends to, e.g. 'D:\\Vault\\Inbox.md'
+# default_web  key of the web search offered under every search, e.g. \"ddg\" or \"g\"
 # [[web]]      prefix searches: type `g rust lifetimes`
 
 ";

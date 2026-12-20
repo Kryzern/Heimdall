@@ -54,6 +54,11 @@ const G_INFO: char = '\u{E946}';
 const G_CLOSE: char = '\u{E8BB}';
 const G_PIN: char = '\u{E718}';
 const G_UNPIN: char = '\u{E77A}';
+const G_TERMINAL: char = '\u{E756}';
+const G_RENAME: char = '\u{E8AC}';
+const G_FILE: char = '\u{E7C3}';
+const G_KILL: char = '\u{E74D}';
+const G_GLOBE: char = '\u{E774}';
 
 /// Things the action menu can do to a result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -66,10 +71,16 @@ enum Act {
     CopyPath,
     Properties,
     Close,
+    Terminal,
+    CopyName,
+    CopyFile,
+    Kill,
+    /// Search the query with the n-th of the configured web searches.
+    Web(usize),
 }
 
 /// (action, glyph, label, shortcut hint)
-type MenuRow = (Act, char, &'static str, &'static str);
+type MenuRow = (Act, char, std::borrow::Cow<'static, str>, &'static str);
 
 /// The right-click menu. `None` rows are separators.
 struct ActionMenu {
@@ -259,6 +270,10 @@ pub struct App {
     pane_hits: std::cell::RefCell<Vec<(Rect, usize)>>,
     pane_hover: Option<usize>,
     pane_press: Option<usize>,
+    /// The row under the pointer, highlighted but not selected.
+    hover_row: Option<usize>,
+    /// The last click on a row, to tell a double-click.
+    last_click: Option<(Instant, usize)>,
 
     height: Spring,
     sel_y: Spring,
@@ -361,6 +376,8 @@ impl App {
             pane_hits: Default::default(),
             pane_hover: None,
             pane_press: None,
+            hover_row: None,
+            last_click: None,
             height: Spring::new(BAR, 420.0, 0.88),
             sel_y: Spring::new(0.0, 560.0, 0.80),
             opacity: Spring::new(0.0, 320.0, 1.0),
@@ -823,6 +840,8 @@ impl App {
         all.retain(|it| it.key.is_empty() || seen.insert(it.key.clone()));
         all.truncate(60);
         self.items = all;
+        self.hover_row = None;
+        self.last_click = None;
         self.sel = keep
             .and_then(|k| self.items.iter().position(|i| i.key == k))
             .unwrap_or(0)
@@ -1409,7 +1428,7 @@ impl App {
     fn pane_actions(&self, it: &Item) -> Vec<MenuRow> {
         match self.menu_rows(it) {
             Some(rows) => rows.into_iter().flatten().collect(),
-            None => vec![(Act::Open, G_OPEN, it.verb(), "")],
+            None => vec![(Act::Open, G_OPEN, it.verb().into(), "")],
         }
     }
 
@@ -1428,32 +1447,50 @@ impl App {
         let mut rows: Vec<Option<MenuRow>> = Vec::new();
         match &it.action {
             Action::Window(_) => {
-                rows.push(Some((Act::Open, G_OPEN, "Switch to", "\u{21B5}")));
-                rows.push(Some((Act::Close, G_CLOSE, "Close window", "")));
+                rows.push(Some((Act::Open, G_OPEN, ("Switch to").into(), "\u{21B5}")));
+                rows.push(Some((Act::Close, G_CLOSE, ("Close window").into(), "")));
+                rows.push(Some((Act::Kill, G_KILL, ("End process").into(), "")));
             }
             Action::Open(target) => {
-                rows.push(Some((Act::Open, G_OPEN, if it.kind == Kind::App { "Launch" } else { "Open" }, "\u{21B5}")));
+                rows.push(Some((Act::Open, G_OPEN, (if it.kind == Kind::App { "Launch" } else { "Open" }).into(), "\u{21B5}")));
                 let ext = it.path.as_deref().unwrap_or(target).rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
                 if it.kind == Kind::App || matches!(ext.as_deref(), Some("exe" | "lnk" | "bat" | "cmd" | "msi" | "msc")) {
-                    rows.push(Some((Act::Admin, G_ADMIN, "Run as administrator", "Ctrl+Shift+\u{21B5}")));
+                    rows.push(Some((Act::Admin, G_ADMIN, ("Run as administrator").into(), "Ctrl+Shift+\u{21B5}")));
                 }
                 if it.path.is_some() {
-                    rows.push(Some((Act::Location, G_FOLDER, "Open file location", "Ctrl+\u{21B5}")));
+                    rows.push(Some((Act::Location, G_FOLDER, ("Open file location").into(), "Ctrl+\u{21B5}")));
+                }
+                if matches!(it.kind, Kind::File | Kind::Folder) {
+                    rows.push(Some((Act::Terminal, G_TERMINAL, ("Open in Terminal").into(), "")));
                 }
                 if it.kind == Kind::File {
-                    rows.push(Some((Act::OpenWith, G_OPEN_WITH, "Open with\u{2026}", "")));
+                    rows.push(Some((Act::OpenWith, G_OPEN_WITH, ("Open with\u{2026}").into(), "")));
                 }
                 if !it.key.is_empty() {
                     rows.push(Some(if self.history.pinned(&it.key) {
-                        (Act::Pin, G_UNPIN, "Unpin", "")
+                        (Act::Pin, G_UNPIN, ("Unpin").into(), "")
                     } else {
-                        (Act::Pin, G_PIN, "Pin to top", "")
+                        (Act::Pin, G_PIN, ("Pin to top").into(), "")
                     }));
                 }
                 if it.path.is_some() {
                     rows.push(None);
-                    rows.push(Some((Act::CopyPath, G_COPY, "Copy path", "Ctrl+C")));
-                    rows.push(Some((Act::Properties, G_INFO, "Properties", "Alt+\u{21B5}")));
+                    rows.push(Some((Act::CopyPath, G_COPY, ("Copy path").into(), "Ctrl+C")));
+                    rows.push(Some((Act::CopyName, G_RENAME, ("Copy name").into(), "")));
+                    if matches!(it.kind, Kind::File | Kind::Folder) {
+                        rows.push(Some((Act::CopyFile, G_FILE, ("Copy file").into(), "")));
+                    }
+                    rows.push(Some((Act::Properties, G_INFO, ("Properties").into(), "Alt+\u{21B5}")));
+                }
+            }
+            Action::Url(url) if it.kind == Kind::Web => {
+                rows.push(Some((Act::Open, G_OPEN, ("Search").into(), "\u{21B5}")));
+                // The same query with every other configured search.
+                for (i, w) in self.cfg.web.iter().enumerate() {
+                    let base = w.url.split("{q}").next().unwrap_or("");
+                    if !base.is_empty() && !url.starts_with(base) {
+                        rows.push(Some((Act::Web(i), G_GLOBE, format!("Search {}", w.name).into(), "")));
+                    }
                 }
             }
             _ => return None,
@@ -1561,6 +1598,42 @@ impl App {
                     menu::properties(p);
                 }
             }
+            Act::Terminal => {
+                if let Some(p) = &path {
+                    let dir = if it.kind == Kind::Folder { p.as_str() } else { platform::parent_dir(p) };
+                    actions::terminal_async(dir);
+                    self.hide();
+                }
+            }
+            Act::CopyName => {
+                if let Some(p) = &path {
+                    actions::copy_text(self.hwnd, platform::file_name(p));
+                    if self.cfg.close_on_copy {
+                        self.hide();
+                    }
+                }
+            }
+            Act::CopyFile => {
+                if let Some(p) = &path {
+                    if actions::copy_file(p) && self.cfg.close_on_copy {
+                        self.hide();
+                    }
+                }
+            }
+            Act::Kill => {
+                if let Action::Window(h) = it.action {
+                    actions::kill_window_process(h);
+                    self.instant_rows.retain(|r| !matches!(r.action, Action::Window(x) if x == h));
+                    self.merge(false);
+                }
+            }
+            Act::Web(i) => {
+                if let Some(w) = self.cfg.web.get(i) {
+                    let q = web_query(&self.edit.text, &self.cfg);
+                    actions::open_async(&w.url.replace("{q}", &actions::url_encode(&q)), false);
+                    self.hide();
+                }
+            }
             Act::Close => {
                 if let Action::Window(h) = it.action {
                     unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0)).ok() };
@@ -1603,7 +1676,7 @@ impl App {
                 g.fill_round(Rect::new(r.x + 6.0, y, r.w - 12.0, MENU_ROW), 8.0 * th.round, hover);
             }
             g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 12.0, y, 26.0, MENU_ROW), if selected { th.text } else { th.sub });
-            g.text(label, &g.fonts.menu, Rect::new(r.x + 44.0, y, r.w - 44.0 - 96.0, MENU_ROW), th.text);
+            g.text(label.as_ref(), &g.fonts.menu, Rect::new(r.x + 44.0, y, r.w - 44.0 - 96.0, MENU_ROW), th.text);
             g.text(hint, &g.fonts.hint, Rect::new(r.x + r.w - 14.0 - 96.0, y, 96.0, MENU_ROW), th.faint);
             y += MENU_ROW;
         }
@@ -1808,6 +1881,9 @@ impl App {
             self.kick();
         }
         if hit.is_some() {
+            if self.hover_row.take().is_some() {
+                self.kick();
+            }
             return;
         }
         if let Some(from) = self.moving_pin {
@@ -1833,8 +1909,11 @@ impl App {
                 return;
             }
         }
-        if let Some(r) = self.row_at(x, y) {
-            self.set_sel(r);
+        // Hovering only highlights; a click selects.
+        let hov = self.row_at(x, y);
+        if hov != self.hover_row {
+            self.hover_row = hov;
+            self.kick();
         }
     }
 
@@ -1921,9 +2000,17 @@ impl App {
             }
             return;
         }
+        // One click selects; a second within the double-click time opens.
         if let Some((_, _, row)) = self.press.take() {
             if self.row_at(x, y) == Some(row) {
-                self.activate(false, false);
+                let limit = unsafe { GetDoubleClickTime() } as u128;
+                let double = self.last_click.is_some_and(|(t, r)| r == row && t.elapsed().as_millis() <= limit);
+                if double {
+                    self.last_click = None;
+                    self.activate(false, false);
+                } else {
+                    self.last_click = Some((Instant::now(), row));
+                }
             }
         }
     }
@@ -2111,6 +2198,10 @@ impl App {
             for vi in 0..n {
                 let i = self.scroll + vi;
                 let Some(it) = self.items.get(i) else { break };
+                if self.hover_row == Some(i) && i != self.sel && self.menu.is_none() {
+                    let c = if th.dark { Color::rgba(1.0, 1.0, 1.0, 0.05) } else { Color::rgba(0.0, 0.0, 0.0, 0.04) };
+                    g.fill_round(Rect::new(M + 8.0, top + vi as f32 * ROW, w - 16.0, ROW), 12.0 * th.round, c);
+                }
                 self.draw_row(g, it, i == self.sel, top + vi as f32 * ROW, w, missing);
             }
             if let Some((_, thumb)) = self.scrollbar() {
@@ -2325,7 +2416,7 @@ impl App {
             }
             let (fg, faint) = if primary { (white(1.0), white(0.75)) } else { (th.text, th.faint) };
             g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 6.0, y, 26.0, ACT_ROW), if primary || hovered { fg } else { th.sub });
-            g.text(label, &g.fonts.menu, Rect::new(r.x + 40.0, y, r.w - 40.0 - 74.0, ACT_ROW), fg);
+            g.text(label.as_ref(), &g.fonts.menu, Rect::new(r.x + 40.0, y, r.w - 40.0 - 74.0, ACT_ROW), fg);
             let hint = if primary { "Enter".to_string() } else if i < 9 { format!("Ctrl+{}", i + 1) } else { String::new() };
             g.text(&hint, &g.fonts.hint, Rect::new(r.x + r.w - 82.0, y, 72.0, ACT_ROW), faint);
             hits.push((r, i));
@@ -2507,4 +2598,14 @@ fn human_size(b: u64) -> String {
     } else {
         format!("{v:.1} {}", U[i])
     }
+}
+
+/// The words a web search row searches for: the query, without a `g ` prefix.
+fn web_query(q: &str, cfg: &Config) -> String {
+    if let Some((key, rest)) = q.split_once(' ') {
+        if cfg.web.iter().any(|w| w.key.eq_ignore_ascii_case(key)) && !rest.trim().is_empty() {
+            return rest.trim().to_string();
+        }
+    }
+    q.trim().to_string()
 }
