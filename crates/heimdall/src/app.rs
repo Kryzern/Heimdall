@@ -1111,7 +1111,7 @@ impl App {
                     actions::open_async(t, true);
                 } else if ctrl {
                     if let Some(p) = it.path.as_deref() {
-                        actions::reveal(p);
+                        actions::reveal_async(p);
                     }
                 } else {
                     actions::open_async(target, false);
@@ -1530,7 +1530,7 @@ impl App {
             }
             Act::Location => {
                 if let Some(p) = &path {
-                    actions::reveal(p);
+                    actions::reveal_async(p);
                     self.hide();
                 }
             }
