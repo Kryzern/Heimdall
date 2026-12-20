@@ -1851,20 +1851,22 @@ impl App {
             self.hide();
             return;
         }
+        // The details pane sits right of the scrollbar: its buttons come first.
+        if let Some(i) = self.pane_hit(x, y) {
+            self.pane_press = Some(i);
+            unsafe { SetCapture(self.hwnd) };
+            return;
+        }
         if let Some((track, thumb)) = self.scrollbar() {
-            // A wider target than the bar itself.
-            if x >= track.x - 6.0 && y >= track.y && y <= track.y + track.h {
+            // A wider target than the bar itself, but not into the details pane.
+            let right = (track.x + track.w + 6.0).min(M + self.panel_w());
+            if x >= track.x - 6.0 && x <= right && y >= track.y && y <= track.y + track.h {
                 let grab = if y >= thumb.y && y <= thumb.y + thumb.h { y - thumb.y } else { thumb.h / 2.0 };
                 self.thumb_grab = Some(grab);
                 self.drag_thumb(y - grab);
                 unsafe { SetCapture(self.hwnd) };
                 return;
             }
-        }
-        if let Some(i) = self.pane_hit(x, y) {
-            self.pane_press = Some(i);
-            unsafe { SetCapture(self.hwnd) };
-            return;
         }
         if let Some(r) = self.row_at(x, y) {
             self.set_sel(r);
