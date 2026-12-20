@@ -94,6 +94,11 @@ pub struct Fonts {
     pub body: IDWriteTextFormat,
     pub menu: IDWriteTextFormat,
     pub menu_glyph: IDWriteTextFormat,
+    /// Details pane: centred, wrapping title.
+    pub detail_title: IDWriteTextFormat,
+    /// Details pane: small centred text, and a big glyph for icon-less rows.
+    pub detail_center: IDWriteTextFormat,
+    pub glyph_big: IDWriteTextFormat,
 }
 
 pub struct Gfx {
@@ -281,7 +286,15 @@ impl Gfx {
                 body: text_format(&dwrite, &small, DWRITE_FONT_WEIGHT_NORMAL, 11.5)?,
                 menu: text_format(&dwrite, &text, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?,
                 menu_glyph: text_format(&dwrite, &icons, DWRITE_FONT_WEIGHT_NORMAL, 15.0)?,
+                detail_title: text_format(&dwrite, &display, DWRITE_FONT_WEIGHT_SEMI_BOLD, 16.0)?,
+                detail_center: text_format(&dwrite, &small, DWRITE_FONT_WEIGHT_NORMAL, 11.5)?,
+                glyph_big: text_format(&dwrite, &icons, DWRITE_FONT_WEIGHT_NORMAL, 40.0)?,
             };
+            fonts.detail_title.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            fonts.detail_title.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            fonts.detail_title.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            fonts.detail_center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            fonts.glyph_big.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             fonts.glyph.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             fonts.glyph_row.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             fonts.menu_glyph.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
@@ -651,4 +664,10 @@ pub fn layout_width(layout: &IDWriteTextLayout) -> f32 {
     let mut m = DWRITE_TEXT_METRICS::default();
     unsafe { layout.GetMetrics(&mut m).ok() };
     m.widthIncludingTrailingWhitespace
+}
+
+pub fn layout_height(layout: &IDWriteTextLayout) -> f32 {
+    let mut m = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut m).ok() };
+    m.height
 }

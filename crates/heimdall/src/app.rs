@@ -5,7 +5,7 @@ use crate::apps::{App as AppEntry, Applet};
 use crate::config::{self, Config};
 use crate::edit::Edit;
 use crate::files::FileSearch;
-use crate::gfx::{caret_x, layout_width, Color, GlassParams, Gfx, Rect};
+use crate::gfx::{caret_x, layout_height, layout_width, Color, GlassParams, Gfx, Rect};
 use crate::history::History;
 use crate::items::*;
 use crate::menu::{self, Menu, Tray};
@@ -32,7 +32,12 @@ const BAR: f32 = 60.0;
 const ROW: f32 = 48.0;
 const PAD: f32 = 6.0;
 const HEADER: f32 = 26.0;
-const PREVIEW: f32 = 340.0;
+const PREVIEW: f32 = 320.0;
+/// The details pane needs this much height for its icon, info and actions.
+const PANE_MIN_H: f32 = 450.0;
+const ACT_ROW: f32 = 34.0;
+/// How far down the screen the window opens (0 = top, 0.5 = middle).
+const TOP_FRACTION: f32 = 0.28;
 const RADIUS: f32 = 22.0;
 const ICON: f32 = 30.0;
 const MENU_W: f32 = 268.0;
@@ -250,6 +255,10 @@ pub struct App {
     preview_on: bool,
     preview: Option<PreviewView>,
     preview_req: Option<String>,
+    /// Action buttons in the details pane as last drawn: (rect, index).
+    pane_hits: std::cell::RefCell<Vec<(Rect, usize)>>,
+    pane_hover: Option<usize>,
+    pane_press: Option<usize>,
 
     height: Spring,
     sel_y: Spring,
@@ -349,6 +358,9 @@ impl App {
             preview_on: false,
             preview: None,
             preview_req: None,
+            pane_hits: Default::default(),
+            pane_hover: None,
+            pane_press: None,
             height: Spring::new(BAR, 420.0, 0.88),
             sel_y: Spring::new(0.0, 560.0, 0.80),
             opacity: Spring::new(0.0, 320.0, 1.0),
@@ -507,11 +519,11 @@ impl App {
         let w = self.cfg.width.clamp(480.0, 1200.0);
         self.rows_cap = self.cfg.max_results.max(self.cfg.max_recent).clamp(3, 14);
         let rows = self.rows_cap as f32;
-        let ww = ((w + PREVIEW + 2.0 * M) * s).ceil() as i32;
-        let wh = ((BAR + 2.0 * PAD + HEADER + ROW * rows + 2.0 * M) * s).ceil() as i32;
+        let ww = ((w + 2.0 * M) * s).ceil() as i32;
+        let wh = ((self.max_inner_h(rows) + 2.0 * M) * s).ceil() as i32;
         let work = mon.work;
         let x = work.left + ((work.right - work.left) - ((w + 2.0 * M) * s) as i32) / 2;
-        let y = work.top + ((work.bottom - work.top) as f32 * 0.17) as i32 - (M * s) as i32;
+        let y = work.top + ((work.bottom - work.top) as f32 * TOP_FRACTION) as i32 - (M * s) as i32;
         self.win = (x, y, ww as u32, wh as u32);
 
         // Capture what is behind us while we are still hidden.
@@ -534,10 +546,12 @@ impl App {
             self.edit.select_all();
         }
         self.preview_on = false;
-        self.pw.snap(0.0);
+        self.pane_hover = None;
+        self.pane_press = None;
         self.confirm_key = None;
         self.mouse_last = (i32::MIN, i32::MIN);
         self.refresh();
+        self.pw.snap(self.pw.target);
         self.height.snap(self.target_height());
         self.sel_y.snap(self.sel_target());
         if self.cfg.animations {
@@ -817,6 +831,7 @@ impl App {
             self.scroll = 0;
         }
         self.ensure_visible();
+        self.sync_pane();
         self.height.target = self.target_height();
         self.sel_y.target = self.sel_target();
         if reset {
@@ -892,8 +907,42 @@ impl App {
 
     // ---- geometry ----------------------------------------------------------
 
-    fn panel_w(&self) -> f32 {
+    /// The whole window panel: search bar across the top.
+    fn total_w(&self) -> f32 {
         self.cfg.width.clamp(480.0, 1200.0)
+    }
+
+    /// The results list: the panel minus the details pane while it's out.
+    fn panel_w(&self) -> f32 {
+        self.total_w() - self.pw.x.clamp(0.0, PREVIEW)
+    }
+
+    /// Tallest the panel can get: the most rows, or the details pane.
+    fn max_inner_h(&self, rows: f32) -> f32 {
+        (BAR + 2.0 * PAD + HEADER + ROW * rows).max(PANE_MIN_H)
+    }
+
+    /// Show the details pane: while searching, or when the preview is asked for.
+    fn pane_wanted(&self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        self.preview_on || matches!(self.mode, Mode::Normal | Mode::Windows | Mode::Path)
+    }
+
+    fn sync_pane(&mut self) {
+        self.pw.target = if self.pane_wanted() { PREVIEW } else { 0.0 };
+    }
+
+    /// The file the details pane describes: the row's path, or a window's program.
+    fn detail_path(it: &Item) -> Option<String> {
+        if let Some(p) = &it.path {
+            return Some(p.clone());
+        }
+        match (&it.action, &it.icon) {
+            (Action::Window(_), Icon::Shell(p)) if !p.starts_with("shell:") => Some(p.clone()),
+            _ => None,
+        }
     }
 
     fn visible_rows(&self) -> usize {
@@ -917,7 +966,12 @@ impl App {
         if n == 0 {
             BAR
         } else {
-            BAR + PAD * 2.0 + self.header_h() + n as f32 * ROW
+            let list = BAR + PAD * 2.0 + self.header_h() + n as f32 * ROW;
+            if self.pw.target > 0.0 {
+                list.max(PANE_MIN_H)
+            } else {
+                list
+            }
         }
     }
 
@@ -1008,16 +1062,17 @@ impl App {
     }
 
     fn shape_rect(&self) -> Rect {
-        Rect::new(M, M, self.panel_w() + self.pw.x.max(0.0), self.height.x)
+        Rect::new(M, M, self.total_w(), self.height.x)
     }
 
     // ---- preview -----------------------------------------------------------
 
     fn load_preview(&mut self) {
-        if !self.preview_on {
+        self.pane_hover = None;
+        if self.pw.target <= 0.0 {
             return;
         }
-        let path = self.items.get(self.sel).and_then(|i| i.path.clone());
+        let path = self.items.get(self.sel).and_then(Self::detail_path);
         if path == self.preview_req {
             return;
         }
@@ -1031,11 +1086,10 @@ impl App {
 
     fn toggle_preview(&mut self) {
         self.preview_on = !self.preview_on;
-        self.pw.target = if self.preview_on { PREVIEW } else { 0.0 };
-        if self.preview_on {
-            self.preview_req = None;
-            self.load_preview();
-        }
+        self.sync_pane();
+        self.height.target = self.target_height();
+        self.preview_req = None;
+        self.load_preview();
         self.kick();
     }
 
@@ -1340,6 +1394,37 @@ impl App {
             }
         };
         let Some(it) = self.items.get(self.sel).cloned() else { return };
+        let Some(rows) = self.menu_rows(&it) else { return };
+        let h = menu_height(&rows);
+        let win_h = self.win.3 as f32 / self.scale;
+        let x = anchor.0.min(M + self.panel_w() - MENU_W - 8.0).max(M + 8.0);
+        let y = if anchor.1 + h > win_h - M + 20.0 { (anchor.1 - h).max(M) } else { anchor.1 };
+        self.menu = Some(ActionMenu { rows, sel: 0, x, y, item: it });
+        self.menu_fade.snap(0.0);
+        self.menu_fade.target = 1.0;
+        self.kick();
+    }
+
+    /// The actions in the details pane: the menu's, or just the row's own verb.
+    fn pane_actions(&self, it: &Item) -> Vec<MenuRow> {
+        match self.menu_rows(it) {
+            Some(rows) => rows.into_iter().flatten().collect(),
+            None => vec![(Act::Open, G_OPEN, it.verb(), "")],
+        }
+    }
+
+    /// Run the selected row's n-th pane action (Ctrl+1 is the first).
+    fn run_pane_action(&mut self, n: usize) {
+        let Some(it) = self.items.get(self.sel).cloned() else { return };
+        if let Some((act, ..)) = self.pane_actions(&it).get(n) {
+            self.close_menu();
+            self.run_act(*act, &it);
+            self.kick();
+        }
+    }
+
+    /// What can be done to a row, `None` rows being separators.
+    fn menu_rows(&self, it: &Item) -> Option<Vec<Option<MenuRow>>> {
         let mut rows: Vec<Option<MenuRow>> = Vec::new();
         match &it.action {
             Action::Window(_) => {
@@ -1371,16 +1456,9 @@ impl App {
                     rows.push(Some((Act::Properties, G_INFO, "Properties", "Alt+\u{21B5}")));
                 }
             }
-            _ => return,
+            _ => return None,
         }
-        let h = menu_height(&rows);
-        let win_h = self.win.3 as f32 / self.scale;
-        let x = anchor.0.min(M + self.panel_w() - MENU_W - 8.0).max(M + 8.0);
-        let y = if anchor.1 + h > win_h - M + 20.0 { (anchor.1 - h).max(M) } else { anchor.1 };
-        self.menu = Some(ActionMenu { rows, sel: 0, x, y, item: it });
-        self.menu_fade.snap(0.0);
-        self.menu_fade.target = 1.0;
-        self.kick();
+        Some(rows)
     }
 
     fn close_menu(&mut self) {
@@ -1658,6 +1736,11 @@ impl App {
                     return true;
                 }
                 b'P' => self.toggle_preview(),
+                // Ctrl+1..9: the details pane's actions.
+                d @ b'1'..=b'9' => {
+                    self.run_pane_action((d - b'1') as usize);
+                    return true;
+                }
                 // Vim-style: Ctrl+J down, Ctrl+K up.
                 b'J' => self.set_sel(self.sel + 1),
                 b'K' => self.set_sel(self.sel.saturating_sub(1)),
@@ -1719,6 +1802,14 @@ impl App {
             self.drag_thumb(y - grab);
             return;
         }
+        let hit = self.pane_hit(x, y);
+        if hit != self.pane_hover {
+            self.pane_hover = hit;
+            self.kick();
+        }
+        if hit.is_some() {
+            return;
+        }
         if let Some(from) = self.moving_pin {
             self.move_pin(from, self.row_at_y(y));
             return;
@@ -1770,11 +1861,24 @@ impl App {
                 return;
             }
         }
+        if let Some(i) = self.pane_hit(x, y) {
+            self.pane_press = Some(i);
+            unsafe { SetCapture(self.hwnd) };
+            return;
+        }
         if let Some(r) = self.row_at(x, y) {
             self.set_sel(r);
             self.press = Some((px, py, r));
             unsafe { SetCapture(self.hwnd) };
         }
+    }
+
+    /// Which details-pane action button is under a point.
+    fn pane_hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.pw.x < PREVIEW - 1.0 {
+            return None;
+        }
+        self.pane_hits.borrow().iter().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i)
     }
 
     /// Drag the pin at row `from` onto row `to`, if that's a pin too.
@@ -1806,6 +1910,12 @@ impl App {
         if self.menu.is_some() {
             if let Some(i) = self.menu_row_at(x, y) {
                 self.menu_run(i);
+            }
+            return;
+        }
+        if let Some(i) = self.pane_press.take() {
+            if self.pane_hit(x, y) == Some(i) {
+                self.run_pane_action(i);
             }
             return;
         }
@@ -1938,6 +2048,7 @@ impl App {
     fn draw(&self, g: &Gfx, shape: Rect, missing: &mut Vec<(String, String)>) {
         let th = &self.theme;
         let w = self.panel_w();
+        let full = self.total_w();
         let opacity = self.opacity.x.clamp(0.0, 1.0);
         let fade = opacity < 0.999;
         if fade {
@@ -1951,7 +2062,7 @@ impl App {
         // Search bar.
         g.text(&sources::G_SEARCH.to_string(), &g.fonts.glyph, Rect::new(M + 12.0, M, 34.0, BAR), th.faint);
         let tx = M + 52.0;
-        let tw = w - 52.0 - 110.0;
+        let tw = full - 52.0 - 110.0;
         if self.edit.text.is_empty() {
             let placeholder = if self.settings_page { "Filter settings" } else { "Search apps, files and settings" };
             g.text(placeholder, &g.fonts.query, Rect::new(tx, M, tw, BAR), th.faint);
@@ -1978,11 +2089,11 @@ impl App {
             Mode::Recent => "? for tips",
             _ => "",
         };
-        g.text(status, &g.fonts.hint, Rect::new(M + w - 130.0, M, 112.0, BAR), th.faint);
+        g.text(status, &g.fonts.hint, Rect::new(M + full - 130.0, M, 112.0, BAR), th.faint);
 
         let n = self.visible_rows();
         if n > 0 {
-            g.hline(M + 16.0, M + w - 16.0, M + BAR, th.line);
+            g.hline(M + 16.0, M + full - 16.0, M + BAR, th.line);
             if self.header_h() > 0.0 {
                 let pinned = self.items.iter().filter(|i| self.history.pinned(&i.key)).count();
                 let header = match self.mode {
@@ -2007,7 +2118,14 @@ impl App {
         }
 
         if self.pw.x > 1.0 {
-            self.draw_preview(g, M + w, shape.h);
+            if self.preview_on {
+                self.pane_hits.borrow_mut().clear();
+                self.draw_preview(g, M + w, M + BAR, shape.h - BAR);
+            } else {
+                self.draw_details(g, M + w, shape.h);
+            }
+        } else {
+            self.pane_hits.borrow_mut().clear();
         }
 
         g.pop_clip();
@@ -2038,7 +2156,8 @@ impl App {
         }
 
         let x = M + 64.0;
-        let hint_w = 120.0;
+        // The details pane says what a row is; the list drops its hint column.
+        let hint_w = if self.pw.x > 1.0 { 0.0 } else { 120.0 };
         let title_w = w - 64.0 - 18.0 - hint_w;
         let confirming = self.confirm_key.as_deref() == Some(it.key.as_str()) && it.confirm;
         let subtitle = if confirming {
@@ -2064,25 +2183,171 @@ impl App {
             (true, true) => (format!("{}  \u{21B5}", it.verb()), th.sub),
             (true, false) => (it.kind.label().to_string(), th.faint),
         };
-        g.text(&hint, &g.fonts.hint, Rect::new(M + w - 18.0 - hint_w, y, hint_w, ROW), colour);
+        if hint_w > 0.0 {
+            g.text(&hint, &g.fonts.hint, Rect::new(M + w - 18.0 - hint_w, y, hint_w, ROW), colour);
+        }
     }
 
-    fn draw_preview(&self, g: &Gfx, x0: f32, h: f32) {
+    /// The details pane, Fluent Search style: a big icon, the name, a few
+    /// facts about it and everything that can be done to it.
+    fn draw_details(&self, g: &Gfx, x0: f32, h: f32) {
+        let th = &self.theme;
+        let mut hits = self.pane_hits.borrow_mut();
+        hits.clear();
+        let Some(it) = self.items.get(self.sel) else { return };
+        let white = |a: f32| Color::rgba(1.0, 1.0, 1.0, a);
+        let black = |a: f32| Color::rgba(0.0, 0.0, 0.0, a);
+        let top = M + BAR + PAD;
+        let bottom = M + h - PAD;
+        g.push_clip(Rect::new(x0, M + BAR, self.pw.x, h - BAR));
+        let card = Rect::new(x0 + 2.0, top + 2.0, PREVIEW - 10.0, (bottom - top - 4.0).max(0.0));
+        let (bg, rim, hover) = if th.dark { (white(0.045), white(0.07), white(0.08)) } else { (white(0.55), black(0.06), black(0.05)) };
+        g.fill_round(card, 14.0 * th.round, bg);
+        g.stroke_round(card, 14.0 * th.round, rim);
+        let cx = card.x + 16.0;
+        let cw = card.w - 32.0;
+        let mut y = card.y + 18.0;
+
+        // Icon, or the file's thumbnail when it has one.
+        let dpath = Self::detail_path(it);
+        let pv = self.preview.as_ref().filter(|p| dpath.as_deref() == Some(p.data.path.as_str()));
+        let hero = 72.0;
+        let hr = Rect::new(card.x + (card.w - hero) / 2.0, y, hero, hero);
+        match pv.and_then(|p| p.bmp.as_ref()) {
+            Some((bmp, bw, bh)) => {
+                let (bw, bh) = (*bw as f32 / self.scale, *bh as f32 / self.scale);
+                let k = (hero / bw).min(hero / bh);
+                let (dw, dh) = (bw * k, bh * k);
+                g.bitmap(bmp, Rect::new(hr.x + (hero - dw) / 2.0, hr.y + (hero - dh) / 2.0, dw, dh), 1.0);
+            }
+            None => match &it.icon {
+                Icon::Shell(p) => {
+                    if let Some(Some(b)) = self.icons.get(&icon_key(p)) {
+                        let s = 56.0;
+                        g.bitmap(b, Rect::new(hr.x + (hero - s) / 2.0, hr.y + (hero - s) / 2.0, s, s), 1.0);
+                    }
+                }
+                Icon::Glyph(c) => {
+                    g.fill_round(hr, 18.0 * th.round, th.accent.alpha(0.20));
+                    g.text(&c.to_string(), &g.fonts.glyph_big, hr, th.text);
+                }
+                Icon::None => {}
+            },
+        }
+        y += hero + 12.0;
+
+        // Name, up to two lines.
+        let title_h = g
+            .layout(&it.title, &g.fonts.detail_title, cw, 44.0)
+            .map(|l| layout_height(&l).min(44.0))
+            .unwrap_or(22.0);
+        g.text(&it.title, &g.fonts.detail_title, Rect::new(cx, y, cw, title_h + 2.0), th.text);
+        y += title_h + 10.0;
+
+        // Chips: what kind of thing it is, and its extension.
+        let mut chips: Vec<String> = Vec::new();
+        let kind = it.kind.label();
+        if !kind.is_empty() {
+            chips.push(kind.to_string());
+        }
+        if it.kind == Kind::File {
+            if let Some(ext) = dpath.as_deref().and_then(|p| std::path::Path::new(p).extension()) {
+                chips.push(format!(".{}", ext.to_string_lossy().to_lowercase()));
+            }
+        }
+        if !chips.is_empty() {
+            let widths: Vec<f32> = chips
+                .iter()
+                .map(|c| g.layout(c, &g.fonts.subtitle, 200.0, 22.0).map(|l| layout_width(&l)).unwrap_or(40.0) + 20.0)
+                .collect();
+            let total = widths.iter().sum::<f32>() + 6.0 * (chips.len() - 1) as f32;
+            let mut x = card.x + (card.w - total) / 2.0;
+            for (c, w) in chips.iter().zip(&widths) {
+                let r = Rect::new(x, y, *w, 22.0);
+                g.fill_round(r, 11.0 * th.round, hover);
+                g.text(c, &g.fonts.subtitle, Rect::new(x + 10.0, y, *w - 10.0, 22.0), th.sub);
+                x += w + 6.0;
+            }
+            y += 22.0 + 14.0;
+        }
+
+        // Facts.
+        let mut info: Vec<(&str, String)> = Vec::new();
+        if let Action::Window(_) = it.action {
+            if let Some(p) = &dpath {
+                info.push(("Program", platform::file_name(p).to_string()));
+            }
+        }
+        if let Some(p) = &dpath {
+            if it.path.is_some() {
+                info.push(("Location", platform::pretty_path(platform::parent_dir(p))));
+            }
+        } else if !it.subtitle.is_empty() {
+            info.push(("Details", it.subtitle.clone()));
+        }
+        if let Some(p) = pv.map(|p| &p.data) {
+            if p.dir {
+                info.push(("Contents", format!("{} items", p.child_count)));
+            } else if let Some(sz) = p.size {
+                if it.path.is_some() {
+                    info.push(("Size", human_size(sz)));
+                }
+            }
+            if let Some(m) = &p.modified {
+                if it.path.is_some() {
+                    info.push(("Modified", m.clone()));
+                }
+            }
+        }
+        for (label, value) in &info {
+            g.text(label, &g.fonts.body, Rect::new(cx, y, 70.0, 18.0), th.faint);
+            g.text(value, &g.fonts.body, Rect::new(cx + 74.0, y, cw - 74.0, 18.0), th.sub);
+            y += 20.0;
+        }
+        if !info.is_empty() {
+            y += 12.0;
+        }
+
+        // Actions: the first is what Enter does.
+        for (i, (_, glyph, label, _)) in self.pane_actions(it).iter().enumerate() {
+            if y + ACT_ROW > card.y + card.h - 8.0 {
+                break;
+            }
+            let r = Rect::new(card.x + 8.0, y, card.w - 16.0, ACT_ROW);
+            let primary = i == 0;
+            let hovered = self.pane_hover == Some(i);
+            if primary {
+                g.fill_round(r, 8.0 * th.round, th.accent.alpha(if hovered { 1.0 } else { 0.85 }));
+            } else if hovered {
+                g.fill_round(r, 8.0 * th.round, hover);
+            }
+            let (fg, faint) = if primary { (white(1.0), white(0.75)) } else { (th.text, th.faint) };
+            g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 6.0, y, 26.0, ACT_ROW), if primary || hovered { fg } else { th.sub });
+            g.text(label, &g.fonts.menu, Rect::new(r.x + 40.0, y, r.w - 40.0 - 74.0, ACT_ROW), fg);
+            let hint = if primary { "Enter".to_string() } else if i < 9 { format!("Ctrl+{}", i + 1) } else { String::new() };
+            g.text(&hint, &g.fonts.hint, Rect::new(r.x + r.w - 82.0, y, 72.0, ACT_ROW), faint);
+            hits.push((r, i));
+            y += ACT_ROW + 2.0;
+        }
+        g.pop_clip();
+    }
+
+    fn draw_preview(&self, g: &Gfx, x0: f32, top: f32, h: f32) {
         let th = &self.theme;
         let pw = self.pw.x;
-        g.push_clip(Rect::new(x0, M, pw, h));
-        g.vline(x0, M + 14.0, M + h - 14.0, th.line);
+        g.push_clip(Rect::new(x0, top, pw, h));
+        g.vline(x0, top + 14.0, top + h - 14.0, th.line);
         let x = x0 + 20.0;
         let cw = PREVIEW - 40.0;
         let Some(pv) = &self.preview else {
             let msg = if self.preview_req.is_some() { "" } else { "No preview" };
-            g.text(msg, &g.fonts.hint, Rect::new(x, M, cw, h), th.faint);
+            g.text(msg, &g.fonts.hint, Rect::new(x, top, cw, h), th.faint);
             g.pop_clip();
             return;
         };
         let p = &pv.data;
         let info_h = 112.0;
-        let area = Rect::new(x, M + 18.0, cw, (h - info_h - 30.0).max(40.0));
+        let area = Rect::new(x, top + 18.0, cw, (h - info_h - 30.0).max(40.0));
 
         if !p.lines.is_empty() {
             g.fill_round(area, 10.0 * th.round, if th.dark { Color::rgba(0.0, 0.0, 0.0, 0.22) } else { Color::rgba(1.0, 1.0, 1.0, 0.45) });
@@ -2111,7 +2376,7 @@ impl App {
             g.bitmap(bmp, r, 1.0);
         }
 
-        let iy = M + h - info_h;
+        let iy = top + h - info_h;
         let name = platform::file_name(&p.path);
         g.text(name, &g.fonts.preview_title, Rect::new(x, iy, cw, 24.0), th.text);
         let mut meta = Vec::new();
