@@ -75,8 +75,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     // system caret lifecycle here so IMEs always have a native caret to locate.
     match msg {
         WM_SETFOCUS => {
-            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(h);
-            CreateCaret(h, None, 1, (24 * dpi / 96).max(1) as i32).ok();
+            CreateCaret(h, None, 1, 1).ok();
         }
         WM_KILLFOCUS => {
             DestroyCaret().ok();

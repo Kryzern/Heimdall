@@ -22,6 +22,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
+use windows::Win32::System::SystemServices::LANG_CHINESE;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -33,9 +34,11 @@ const HOTKEY_ID: i32 = 1;
 // Layout, in DIPs.
 const M: f32 = 40.0; // margin around the panel: room for the shadow and refraction
 const BAR: f32 = 60.0;
+const SEARCH_DIVIDER_Y: f32 = M + BAR;
 const QUERY_X: f32 = M + 52.0;
 const CARET_TOP: f32 = M + BAR / 2.0 - 12.0;
 const CARET_HEIGHT: f32 = 24.0;
+const PINYIN_CANDIDATE_ANCHOR_Y: f32 = CARET_TOP + 9.0;
 const CANDIDATE_GAP: f32 = 4.0;
 const ROW: f32 = 48.0;
 const PAD: f32 = 6.0;
@@ -1615,10 +1618,14 @@ impl App {
         let pixel_x = |dip: f32| ((center + (dip - center) * zoom) * self.scale).round() as i32;
         let pixel_y = |dip: f32| ((shape.y + (dip - shape.y) * zoom) * self.scale).round() as i32;
         let x = pixel_x(QUERY_X + offset);
-        let bottom = pixel_y(M + BAR + CANDIDATE_GAP);
+        let bottom = pixel_y(SEARCH_DIVIDER_Y + CANDIDATE_GAP);
         unsafe {
-            // Some IMEs also use the invisible system caret to place candidates.
-            let y = if self.composition.is_some() { bottom } else { pixel_y(CARET_TOP) };
+            let primary_language = GetKeyboardLayout(0).0 as usize as u32 & 0x03FF;
+            let chinese_ime = primary_language == LANG_CHINESE;
+            // Microsoft Pinyin offsets the candidate UI below its anchor.
+            // Place the anchor inside the text line so the popup meets the underline.
+            let y = if chinese_ime { pixel_y(PINYIN_CANDIDATE_ANCHOR_Y) } else { bottom };
+            // Some Chinese IMEs use the system caret instead of a candidate form.
             SetCaretPos(x, y).ok();
             if candidates == 0 {
                 return;
@@ -1627,6 +1634,15 @@ impl App {
             if imc.is_invalid() {
                 return;
             }
+            let origin = POINT { x, y };
+            // Some IMEs anchor their native candidates to the composition origin.
+            let _ = ImmSetCompositionWindow(imc, &COMPOSITIONFORM {
+                dwStyle: CFS_POINT,
+                ptCurrentPos: origin,
+                ..Default::default()
+            });
+            // Chinese IMEs using the TSF compatibility layer expect an explicit point.
+            let style = if chinese_ime { CFS_CANDIDATEPOS } else { CFS_EXCLUDE };
             let excluded = RECT {
                 left: pixel_x(M),
                 top: pixel_y(M),
@@ -1639,8 +1655,8 @@ impl App {
                 }
                 let _ = ImmSetCandidateWindow(imc, &CANDIDATEFORM {
                     dwIndex: index,
-                    dwStyle: CFS_EXCLUDE,
-                    ptCurrentPos: POINT { x, y: bottom },
+                    dwStyle: style,
+                    ptCurrentPos: origin,
                     rcArea: excluded,
                 });
             }
@@ -1662,7 +1678,8 @@ impl App {
     }
 
     /// Read the inline preedit and any committed result from the IME.
-    /// A result we insert here must not also be forwarded as WM_IME_CHAR.
+    /// Reports whether the app handled the message. When the IME reports a
+    /// result but IMM cannot read it, let the default handler deliver it as text.
     fn update_composition(&mut self, flags: u32) -> bool {
         if !self.visible || self.recording {
             return true;
@@ -1701,7 +1718,7 @@ impl App {
         self.caret_on = true;
         self.position_ime(1);
         self.kick();
-        result.is_some()
+        flags & GCS_RESULTSTR.0 == 0 || result.is_some()
     }
 
     fn key_down(&mut self, vk: u16) -> bool {
@@ -2165,7 +2182,7 @@ impl App {
 
         let n = self.visible_rows();
         if n > 0 {
-            g.hline(M + 16.0, M + w - 16.0, M + BAR, th.line);
+            g.hline(M + 16.0, M + w - 16.0, SEARCH_DIVIDER_Y, th.line);
             if self.header_h() > 0.0 {
                 let pinned = self.items.iter().filter(|i| self.history.pinned(&i.key)).count();
                 let header = match self.mode {
@@ -2378,7 +2395,7 @@ impl App {
                     self.position_ime(1);
                     self.kick();
                 }
-                return None;
+                // DefWindowProc can reset the forms and show its own preedit.
             }
             WM_IME_COMPOSITION => {
                 if !self.update_composition(lp.0 as u32) {
