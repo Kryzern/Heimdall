@@ -27,6 +27,8 @@ pub struct Config {
     pub corners: String,
     /// Animate opening, resizing and moving the selection.
     pub animations: bool,
+    /// Christmas mode: snow falls over the panel while it's open.
+    pub christmas: bool,
     /// Left out of file search: drives ("D:"), folders ("C:\Windows") or
     /// folder names anywhere ("node_modules").
     pub exclude: Vec<String>,
@@ -86,6 +88,7 @@ impl Default for Config {
             shadow: "normal".into(),
             corners: "round".into(),
             animations: true,
+            christmas: false,
             exclude: Vec::new(),
             width: 860.0,
             max_results: 8,
@@ -125,6 +128,7 @@ const HEADER: &str = "\
 # shadow       \"normal\" | \"soft\" | \"off\"
 # corners      \"round\" | \"windows\" (like Windows 11) | \"square\"
 # animations   false makes everything appear instantly
+# christmas    true makes it snow in the search window
 # max_results  results shown at once while searching (3 to 14)
 # max_recent   pinned and recent items shown when the search box is empty (3 to 14)
 # exclude      left out of file search: drives, folders or folder names anywhere,

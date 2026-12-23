@@ -33,6 +33,7 @@ const G_ANIM: char = '\u{E916}';
 const G_RECENT: char = '\u{E823}';
 const G_GAME: char = '\u{E7FC}';
 const G_TIP: char = '\u{E82F}';
+const G_CHRISTMAS: char = '\u{E734}';
 const G_FILTER: char = '\u{E71C}';
 const G_NOTE: char = '\u{E70B}';
 const G_CLEAR: char = '\u{E894}';
@@ -532,6 +533,7 @@ pub fn settings(q: &str, cfg: &Config, recording: bool, notice: Option<&str>, ha
         ("Shadow", "Normal, soft or off".into(), G_SHADOW, S::Shadow, cap(&cfg.shadow)),
         ("Corners", "Round, Windows (like Windows 11) or square".into(), G_CORNERS, S::Corners, cap(&cfg.corners)),
         ("Animations", "Turn off to make everything appear instantly".into(), G_ANIM, S::Animations, on(cfg.animations)),
+        ("Christmas mode", "Snow falls in the search window. Stays on until you turn it off".into(), G_CHRISTMAS, S::Christmas, on(cfg.christmas)),
         ("Recent items", "Show recent files when the search box is empty".into(), G_RECENT, S::Recent, on(cfg.show_recent)),
         ("Recent items shown", "Pinned and recent items listed before you type".into(), G_RECENT, S::RecentRows, cfg.max_recent.clamp(3, 14).to_string()),
         ("Search results shown", "Results listed at once while searching; scroll for more".into(), G_LIST, S::SearchRows, cfg.max_results.clamp(3, 14).to_string()),
@@ -922,6 +924,10 @@ mod shortcut_tests {
         // An older config without the new keys still loads, with DuckDuckGo.
         let old: Config = toml::from_str("hotkey = \"Ctrl+Space\"").unwrap();
         assert!(old.shortcuts.is_empty());
+        // Christmas mode is off until asked for, then survives a save.
+        assert!(!old.christmas);
+        let on = toml::to_string(&Config { christmas: true, ..Config::default() }).unwrap();
+        assert!(toml::from_str::<Config>(&on).unwrap().christmas);
         assert_eq!(old.default_web, "ddg");
     }
 }

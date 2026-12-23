@@ -273,6 +273,8 @@ pub struct App {
     /// one's preview is ready, so switching doesn't flash an empty pane.
     shown: Option<Item>,
     pane_fade: Spring,
+    /// What the falling snow's clock counts from.
+    snow_start: Instant,
     preview_req: Option<String>,
     /// Action buttons in the details pane as last drawn: (rect, index).
     pane_hits: std::cell::RefCell<Vec<(Rect, usize)>>,
@@ -382,6 +384,7 @@ impl App {
             previews: HashMap::new(),
             shown: None,
             pane_fade: Spring::new(1.0, 520.0, 1.0),
+            snow_start: Instant::now(),
             preview_req: None,
             pane_hits: Default::default(),
             pane_hover: None,
@@ -1396,6 +1399,7 @@ impl App {
             Setting::Shadow => cycle(&mut c.shadow, &["normal", "soft", "off"]),
             Setting::Corners => cycle(&mut c.corners, &["round", "windows", "square"]),
             Setting::Animations => c.animations = !c.animations,
+            Setting::Christmas => c.christmas = !c.christmas,
             Setting::Recent => c.show_recent = !c.show_recent,
             Setting::ClearOnClose => c.clear_on_close = !c.clear_on_close,
             Setting::CloseOnCopy => c.close_on_copy = !c.close_on_copy,
@@ -2148,6 +2152,8 @@ impl App {
             }
             moving |= s.step(dt);
         }
+        // Snow keeps falling for as long as the window is open.
+        moving |= self.cfg.christmas;
         self.render();
         if crate::trace() {
             let ms = now.elapsed().as_secs_f64() * 1e3;
@@ -2243,6 +2249,9 @@ impl App {
             g.set_transform(self.zoom.x, shape.x + shape.w / 2.0, shape.y);
         }
         g.push_clip(shape);
+        if self.cfg.christmas {
+            self.draw_snow(g, shape);
+        }
 
         // Search bar.
         g.text(&sources::G_SEARCH.to_string(), &g.fonts.glyph, Rect::new(M + 12.0, M, 34.0, BAR), th.faint);
@@ -2322,6 +2331,34 @@ impl App {
         g.reset_transform();
         if fade {
             g.pop_layer();
+        }
+    }
+
+    /// Christmas mode: snow drifting down behind the text. Each flake's place
+    /// follows from its number and the time, so there's nothing to keep track of.
+    fn draw_snow(&self, g: &Gfx, shape: Rect) {
+        const FLAKES: u32 = 120;
+        let t = self.snow_start.elapsed().as_secs_f64();
+        // Fall through the tallest the panel gets, so resizing doesn't move them.
+        let fall = self.max_inner_h(self.rows_cap as f32) as f64 + 12.0;
+        for i in 0..FLAKES {
+            // Steady pseudo-random numbers in 0..1 for this flake.
+            let rnd = |k: u32| {
+                let mut h = (i * 7 + k + 1).wrapping_mul(0x9E37_79B9);
+                h = (h ^ (h >> 16)).wrapping_mul(0x85EB_CA6B);
+                h ^= h >> 13;
+                (h & 0xFFFF) as f64 / 65536.0
+            };
+            // Bigger flakes look nearer: they fall faster and show more.
+            let near = rnd(0);
+            let r = (0.9 + 1.7 * near) as f32;
+            let y = (rnd(1) * fall + t * (16.0 + 30.0 * near)) % fall - 6.0;
+            let sway = (t * (0.5 + 0.7 * rnd(2)) + rnd(3) * 6.283).sin() * (4.0 + 8.0 * rnd(4));
+            let x = rnd(5) * shape.w as f64 + sway;
+            let a = (0.22 + 0.45 * near) as f32;
+            // White on dark; an icy blue on the light theme, where white vanishes.
+            let c = if self.theme.dark { Color::rgba(1.0, 1.0, 1.0, a) } else { Color::rgba(0.36, 0.58, 0.86, a) };
+            g.fill_round(Rect::new(shape.x + x as f32 - r, shape.y + y as f32 - r, 2.0 * r, 2.0 * r), r, c);
         }
     }
 

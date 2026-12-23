@@ -89,6 +89,7 @@ pub enum Setting {
     Shadow,
     Corners,
     Animations,
+    Christmas,
     Recent,
     ClearOnClose,
     CloseOnCopy,
