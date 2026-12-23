@@ -50,6 +50,12 @@ catalog! {
     Settings => "Settings", "设置";
     SettingsHeader => "SETTINGS", "设置";
     FilterSettings => "Filter settings", "筛选设置";
+    SearchPlaceholder => "Search apps, files and settings", "搜索应用、文件和设置";
+    SearchWindows => "Windows", "窗口";
+    SearchBrowse => "Browse", "浏览";
+    SearchTips => "Tips", "使用提示";
+    SearchIndexing => "Indexing…", "正在建立索引…";
+    SearchTipHint => "? for tips", "输入 ? 查看提示";
     SettingsCommand => "Heimdall: Settings", "Heimdall：设置";
     SettingsTip => "Heimdall settings", "Heimdall 设置";
     SettingsTipDetail => "Change the hotkey, theme, shadow and more", "更改热键、主题、阴影等设置";

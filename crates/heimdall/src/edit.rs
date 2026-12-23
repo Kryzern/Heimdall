@@ -126,6 +126,16 @@ impl Edit {
     pub fn caret16(&self) -> u32 {
         self.text.chars().take(self.caret).map(|c| c.len_utf16() as u32).sum()
     }
+
+    /// Display the IME's uncommitted text at the insertion point.
+    pub fn with_preedit(&self, preedit: &str) -> String {
+        if self.all {
+            return preedit.into();
+        }
+        let mut text = self.text.clone();
+        text.insert_str(self.byte(self.caret), preedit);
+        text
+    }
 }
 
 #[cfg(test)]
@@ -144,5 +154,18 @@ mod tests {
         e.select_all();
         e.insert("x");
         assert_eq!(e.text, "x");
+    }
+
+    #[test]
+    fn preedit_previews_insertion_and_selection_without_changing_query() {
+        let mut e = Edit::default();
+        e.set("𠮷文件");
+        e.left(false);
+        assert_eq!(e.with_preedit("jian"), "𠮷文jian件");
+        assert_eq!(e.caret16(), 3);
+        e.select_all();
+        assert_eq!(e.with_preedit("xiang"), "xiang");
+        assert_eq!(e.text, "𠮷文件");
+        assert!(e.all);
     }
 }

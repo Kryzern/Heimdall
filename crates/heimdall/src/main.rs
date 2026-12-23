@@ -81,6 +81,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_KILLFOCUS => {
             DestroyCaret().ok();
         }
+        WM_IME_SETCONTEXT => {
+            use windows::Win32::UI::Input::Ime::ISC_SHOWUICOMPOSITIONWINDOW;
+            // Keep the native candidates. The search field draws the preedit.
+            return DefWindowProcW(h, msg, wp, LPARAM(lp.0 & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)));
+        }
         _ => {}
     }
     match with_app(|app| app.handle(msg, wp, lp)).flatten() {

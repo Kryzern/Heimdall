@@ -14,12 +14,14 @@ use crate::platform;
 use crate::shell::{Done, Job, Preview, Worker};
 use crate::sources::{self, Ctx, Mode};
 use crate::update::{self, Install, State as UpdateState, Updater};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE;
 use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -34,6 +36,7 @@ const BAR: f32 = 60.0;
 const QUERY_X: f32 = M + 52.0;
 const CARET_TOP: f32 = M + BAR / 2.0 - 12.0;
 const CARET_HEIGHT: f32 = 24.0;
+const CANDIDATE_GAP: f32 = 4.0;
 const ROW: f32 = 48.0;
 const PAD: f32 = 6.0;
 const HEADER: f32 = 26.0;
@@ -199,6 +202,12 @@ struct PreviewView {
     bmp: Option<(ID2D1Bitmap1, u32, u32)>,
 }
 
+#[derive(Default)]
+struct Composition {
+    text: String,
+    cursor16: u32,
+}
+
 pub struct App {
     hwnd: HWND,
     gfx: Option<Gfx>,
@@ -265,7 +274,7 @@ pub struct App {
     frame_pending: bool,
     caret_on: bool,
     eat_char: bool,
-    composing: bool,
+    composition: Option<Composition>,
     high_surrogate: Option<u16>,
 
     mouse_last: (i32, i32),
@@ -365,7 +374,7 @@ impl App {
             frame_pending: false,
             caret_on: true,
             eat_char: false,
-            composing: false,
+            composition: None,
             high_surrogate: None,
             mouse_last: (i32::MIN, i32::MIN),
             press: None,
@@ -494,6 +503,7 @@ impl App {
     }
 
     pub fn show(&mut self) {
+        self.cancel_composition();
         if let Some(cfg) = self.loader.poll() {
             let hotkey_changed = cfg.hotkey != self.cfg.hotkey;
             if cfg.start_with_windows != self.cfg.start_with_windows {
@@ -568,7 +578,7 @@ impl App {
             windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd)).ok();
             SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
         }
-        self.position_ime(true, 1);
+        self.position_ime(1);
         self.caret_on = true;
         if self.apps_at.is_none_or(|t| t.elapsed().as_secs() > 600) {
             self.apps_at = Some(Instant::now());
@@ -1057,6 +1067,7 @@ impl App {
     // ---- actions -----------------------------------------------------------
 
     fn activate(&mut self, ctrl: bool, shift: bool) {
+        self.cancel_composition();
         let Some(it) = self.items.get(self.sel).cloned() else { return };
         if it.confirm && self.confirm_key.as_deref() != Some(it.key.as_str()) {
             self.confirm_key = Some(it.key.clone());
@@ -1206,6 +1217,7 @@ impl App {
         if !self.visible {
             self.show();
         }
+        self.cancel_composition();
         self.settings_page = true;
         self.notice = None;
         self.edit.clear();
@@ -1585,7 +1597,7 @@ impl App {
         self.panel_w() - 52.0 - 110.0
     }
 
-    fn position_ime(&self, composition: bool, candidates: u32) {
+    fn position_ime(&self, candidates: u32) {
         if !self.visible || unsafe { GetFocus() } != self.hwnd {
             return;
         }
@@ -1600,27 +1612,27 @@ impl App {
         let shape = self.shape_rect();
         let center = shape.x + shape.w / 2.0;
         let zoom = self.zoom.x;
-        let pixel = |dip: f32| (dip * self.scale).round() as i32;
-        let x = pixel(center + (QUERY_X + offset - center) * zoom);
-        let y = pixel(shape.y + (CARET_TOP - shape.y) * zoom);
-        let bottom = y + pixel(CARET_HEIGHT * zoom).max(1);
+        let pixel_x = |dip: f32| ((center + (dip - center) * zoom) * self.scale).round() as i32;
+        let pixel_y = |dip: f32| ((shape.y + (dip - shape.y) * zoom) * self.scale).round() as i32;
+        let x = pixel_x(QUERY_X + offset);
+        let bottom = pixel_y(M + BAR + CANDIDATE_GAP);
         unsafe {
-            // DirectWrite draws the visible caret. The system caret anchors IMEs.
+            // Some IMEs also use the invisible system caret to place candidates.
+            let y = if self.composition.is_some() { bottom } else { pixel_y(CARET_TOP) };
             SetCaretPos(x, y).ok();
-            if !composition && candidates == 0 {
+            if candidates == 0 {
                 return;
             }
             let imc = ImmGetContext(self.hwnd);
             if imc.is_invalid() {
                 return;
             }
-            if composition {
-                let _ = ImmSetCompositionWindow(imc, &COMPOSITIONFORM {
-                    dwStyle: CFS_POINT,
-                    ptCurrentPos: POINT { x, y },
-                    ..Default::default()
-                });
-            }
+            let excluded = RECT {
+                left: pixel_x(M),
+                top: pixel_y(M),
+                right: pixel_x(M + self.panel_w()),
+                bottom,
+            };
             for index in 0..4 {
                 if candidates & (1 << index) == 0 {
                     continue;
@@ -1629,7 +1641,7 @@ impl App {
                     dwIndex: index,
                     dwStyle: CFS_EXCLUDE,
                     ptCurrentPos: POINT { x, y: bottom },
-                    rcArea: RECT { left: x, top: y, right: x + 1, bottom },
+                    rcArea: excluded,
                 });
             }
             let _ = ImmReleaseContext(self.hwnd, imc);
@@ -1637,7 +1649,7 @@ impl App {
     }
 
     fn cancel_composition(&mut self) {
-        if !std::mem::take(&mut self.composing) {
+        if self.composition.take().is_none() {
             return;
         }
         unsafe {
@@ -1647,6 +1659,49 @@ impl App {
                 let _ = ImmReleaseContext(self.hwnd, imc);
             }
         }
+    }
+
+    /// Read the inline preedit and any committed result from the IME.
+    /// A result we insert here must not also be forwarded as WM_IME_CHAR.
+    fn update_composition(&mut self, flags: u32) -> bool {
+        if !self.visible || self.recording {
+            return true;
+        }
+        let (result, preedit, cursor) = unsafe {
+            let imc = ImmGetContext(self.hwnd);
+            if imc.is_invalid() {
+                return false;
+            }
+            let result = (flags & GCS_RESULTSTR.0 != 0).then(|| ime_string(imc, GCS_RESULTSTR)).flatten();
+            let preedit = (flags & GCS_COMPSTR.0 != 0).then(|| ime_string(imc, GCS_COMPSTR)).flatten();
+            let cursor = if preedit.is_some() || flags & GCS_CURSORPOS.0 != 0 {
+                ImmGetCompositionStringW(imc, GCS_CURSORPOS, None, 0)
+            } else {
+                -1
+            };
+            let _ = ImmReleaseContext(self.hwnd, imc);
+            (result, preedit, u32::try_from(cursor).ok())
+        };
+        if let Some(committed) = &result {
+            self.high_surrogate = None;
+            self.eat_char = false;
+            self.insert_query_text(committed);
+        }
+        if let Some(text) = preedit {
+            let cursor16 = cursor.unwrap_or(text.encode_utf16().count() as u32);
+            self.composition = Some(Composition { text, cursor16 });
+        } else if let Some(comp) = &mut self.composition {
+            if result.is_some() || flags == 0 {
+                // Keep the session active until END, even when its text is cleared.
+                *comp = Composition::default();
+            } else if let Some(cursor16) = cursor {
+                comp.cursor16 = cursor16;
+            }
+        }
+        self.caret_on = true;
+        self.position_ime(1);
+        self.kick();
+        result.is_some()
     }
 
     fn key_down(&mut self, vk: u16) -> bool {
@@ -1780,12 +1835,19 @@ impl App {
             char::from_u32(unit.into())
         };
         let Some(c) = c else { return };
-        self.menu = None;
         if c.is_control() {
+            self.menu = None;
             return;
         }
         let mut buf = [0u8; 4];
-        self.edit.insert(c.encode_utf8(&mut buf));
+        self.insert_query_text(c.encode_utf8(&mut buf));
+    }
+
+    fn insert_query_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.edit.insert(text);
         self.caret_on = true;
         self.refresh();
     }
@@ -2029,7 +2091,7 @@ impl App {
             return;
         }
         self.gfx = Some(gfx);
-        self.position_ime(false, 0);
+        self.position_ime(0);
         let px = (ICON * self.scale).round() as u32;
         for (key, path) in missing {
             if self.icon_pending.insert(key.clone()) {
@@ -2055,30 +2117,48 @@ impl App {
         g.text(&sources::G_SEARCH.to_string(), &g.fonts.glyph, Rect::new(M + 12.0, M, 34.0, BAR), th.faint);
         let tx = QUERY_X;
         let tw = self.query_width();
-        if self.edit.text.is_empty() {
-            let placeholder = if self.settings_page { self.cfg.language.text(Text::FilterSettings) } else { "Search apps, files and settings" };
-            g.text(placeholder, &g.fonts.query, Rect::new(tx, M, tw, BAR), th.faint);
+        let tr = |message| self.cfg.language.text(message);
+        let query = match &self.composition {
+            Some(comp) => Cow::Owned(self.edit.with_preedit(&comp.text)),
+            None => Cow::Borrowed(self.edit.text.as_str()),
+        };
+        if query.is_empty() {
+            if self.composition.is_none() {
+                let placeholder = tr(if self.settings_page { Text::FilterSettings } else { Text::SearchPlaceholder });
+                g.text(placeholder, &g.fonts.query, Rect::new(tx, M, tw, BAR), th.faint);
+            }
             if self.caret_on {
                 g.fill(Rect::new(tx, CARET_TOP, 1.5, CARET_HEIGHT), th.accent);
             }
-        } else if let Some(layout) = g.layout(&self.edit.text, &g.fonts.query, tw, BAR) {
-            if self.edit.all {
+        } else if let Some(layout) = g.layout(&query, &g.fonts.query, tw, BAR) {
+            let caret = self.edit.caret16();
+            let caret = if let Some(comp) = &self.composition {
+                let start = if self.edit.all { 0 } else { caret };
+                let length = comp.text.encode_utf16().count() as u32;
+                if length != 0 {
+                    unsafe { layout.SetUnderline(true, DWRITE_TEXT_RANGE { startPosition: start, length }).ok() };
+                }
+                Some(start + comp.cursor16.min(length))
+            } else if self.edit.all {
                 let lw = layout_width(&layout).min(tw);
                 g.fill_round(Rect::new(tx - 2.0, M + BAR / 2.0 - 14.0, lw + 4.0, 28.0), 5.0, th.accent.alpha(0.32));
-            }
+                None
+            } else {
+                Some(caret)
+            };
             g.draw_layout(&layout, (tx, M), th.text);
-            if self.caret_on && !self.edit.all {
-                let cx = caret_x(&layout, self.edit.caret16());
+            if let Some(caret) = caret.filter(|_| self.caret_on) {
+                let cx = caret_x(&layout, caret);
                 g.fill(Rect::new(tx + cx, CARET_TOP, 1.5, CARET_HEIGHT), th.accent);
             }
         }
         let status = match self.mode {
-            Mode::Windows => "Windows",
-            Mode::Path => "Browse",
-            Mode::Settings => self.cfg.language.text(Text::Settings),
-            Mode::Help => "Tips",
-            _ if !self.files.ready() => "Indexing\u{2026}",
-            Mode::Recent => "? for tips",
+            Mode::Windows => tr(Text::SearchWindows),
+            Mode::Path => tr(Text::SearchBrowse),
+            Mode::Settings => tr(Text::Settings),
+            Mode::Help => tr(Text::SearchTips),
+            _ if !self.files.ready() => tr(Text::SearchIndexing),
+            Mode::Recent => tr(Text::SearchTipHint),
             _ => "",
         };
         g.text(status, &g.fonts.hint, Rect::new(M + w - 130.0, M, 112.0, BAR), th.faint);
@@ -2291,23 +2371,36 @@ impl App {
             m if m == crate::shell::WM_SHELL_DONE => self.on_shell(),
             update::WM_UPDATE => self.on_update(),
             WM_IME_STARTCOMPOSITION => {
-                self.composing = true;
-                self.position_ime(true, 1);
+                if self.visible && !self.recording {
+                    self.menu = None;
+                    self.eat_char = false;
+                    self.composition = Some(Composition::default());
+                    self.position_ime(1);
+                    self.kick();
+                }
                 return None;
             }
-            WM_IME_NOTIFY if wp.0 as u32 == IMN_OPENCANDIDATE => {
-                self.position_ime(false, lp.0 as u32);
+            WM_IME_COMPOSITION => {
+                if !self.update_composition(lp.0 as u32) {
+                    return None;
+                }
+            }
+            WM_IME_NOTIFY if matches!(wp.0 as u32, IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE) => {
+                self.position_ime(lp.0 as u32);
                 return None;
             }
             WM_IME_ENDCOMPOSITION => {
-                self.composing = false;
+                if self.composition.take().is_some() {
+                    self.position_ime(0);
+                    self.kick();
+                }
                 return None;
             }
             WM_INPUTLANGCHANGE => {
-                self.position_ime(true, 1);
+                self.position_ime(1);
                 return None;
             }
-            WM_KEYDOWN | WM_SYSKEYDOWN if self.composing => return None,
+            WM_KEYDOWN | WM_SYSKEYDOWN if self.composition.is_some() => return None,
             WM_KEYDOWN => {
                 if !self.key_down(wp.0 as u16) {
                     return None;
@@ -2339,6 +2432,16 @@ impl App {
         }
         Some(LRESULT(0))
     }
+}
+
+unsafe fn ime_string(imc: HIMC, kind: IME_COMPOSITION_STRING) -> Option<String> {
+    let bytes = u32::try_from(ImmGetCompositionStringW(imc, kind, None, 0)).ok()?;
+    if bytes == 0 {
+        return Some(String::new());
+    }
+    let mut buffer = vec![0u16; bytes.div_ceil(2) as usize];
+    let read = u32::try_from(ImmGetCompositionStringW(imc, kind, Some(buffer.as_mut_ptr().cast()), bytes)).ok()?;
+    Some(String::from_utf16_lossy(buffer.get(..(read / 2) as usize)?))
 }
 
 /// The next of the row counts offered in settings, wrapping around.
