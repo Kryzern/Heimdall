@@ -4,6 +4,7 @@
 use crate::actions::url_encode;
 use crate::apps::{App, Applet};
 use crate::config::Config;
+use crate::i18n::{self, Locale, Text};
 use crate::items::*;
 use crate::items::Setting as S;
 use crate::platform::{self, pretty_path};
@@ -93,7 +94,7 @@ pub fn instant(q: &str, ctx: &Ctx, own: HWND) -> (Vec<Item>, bool) {
     let mut out = Vec::new();
     match mode(q) {
         Mode::Recent | Mode::Settings => return (out, false),
-        Mode::Help => return (tips(), false),
+        Mode::Help => return (tips(ctx.cfg.language), false),
         Mode::Windows => {
             windows(q.trim_start()[1..].trim(), own, &mut out);
             return (out, false);
@@ -233,11 +234,12 @@ fn commands(q: &str, ctx: &Ctx, out: &mut Vec<Item>) {
     win_settings(q, out);
     applets(q, ctx.applets, out);
 
+    let tr = |message| ctx.cfg.language.text(message);
     let mut own: Vec<(&str, &str, Internal)> = vec![
-        ("Heimdall: Settings", "heimdall settings preferences hotkey shortcut theme", Internal::Settings),
-        ("Heimdall: Open config file", "heimdall config toml edit", Internal::EditConfig),
+        (tr(Text::SettingsCommand), "heimdall settings preferences hotkey shortcut theme 设置", Internal::Settings),
+        (tr(Text::OpenConfigCommand), "heimdall config toml edit", Internal::EditConfig),
         ("Heimdall: Rebuild file index", "heimdall rebuild reindex index", Internal::ReloadIndex),
-        ("Heimdall: Check for updates", "heimdall update upgrade version", Internal::CheckUpdates),
+        (tr(Text::CheckUpdatesCommand), "heimdall update upgrade version", Internal::CheckUpdates),
         ("Heimdall: Import Flow Launcher web searches", "heimdall import flow launcher", Internal::ImportFlow),
         ("Heimdall: Quit", "heimdall quit exit close", Internal::Quit),
     ];
@@ -256,8 +258,14 @@ fn commands(q: &str, ctx: &Ctx, out: &mut Vec<Item>) {
             .filter_map(|a| fuzzy_words(q, &Target::new(a)).map(|(s, _)| s))
             .max();
         if let Some(score) = best.filter(|s| *s >= 450) {
+            let key_title = match cmd {
+                Internal::Settings => Locale::English.text(Text::SettingsCommand),
+                Internal::EditConfig => Locale::English.text(Text::OpenConfigCommand),
+                Internal::CheckUpdates => Locale::English.text(Text::CheckUpdatesCommand),
+                _ => title,
+            };
             let mut it = Item::new(title, "", Kind::Command, heimdall_icon(), Action::Heimdall(cmd))
-                .with_key(format!("h:{title}"));
+                .with_key(format!("h:{key_title}"));
             it.score = score - 60;
             out.push(it);
         }
@@ -453,7 +461,7 @@ fn ends_with_newline(path: &str) -> bool {
 }
 
 /// The `?` page: what you can type.
-fn tips() -> Vec<Item> {
+fn tips(locale: Locale) -> Vec<Item> {
     let rows: &[(&str, &str, char, &str)] = &[
         ("ext:pdf", "Only these extensions, e.g. ext:pdf,docx", G_FILTER, "ext:"),
         ("type:image", "Also video, audio, doc, code, archive, app, folder and file", G_FILTER, "type:"),
@@ -475,7 +483,7 @@ fn tips() -> Vec<Item> {
         })
         .collect();
     out.push(
-        Item::new("Heimdall settings", "Change the hotkey, theme, shadow and more", Kind::Tip, heimdall_icon(), Action::Heimdall(Internal::Settings))
+        Item::new(locale.text(Text::SettingsTip), locale.text(Text::SettingsTipDetail), Kind::Tip, heimdall_icon(), Action::Heimdall(Internal::Settings))
             .with_key("tip:settings"),
     );
     let n = out.len() as i32;
@@ -488,61 +496,68 @@ fn tips() -> Vec<Item> {
 /// Heimdall's settings page, filtered by `q`. `recording` and `notice` describe
 /// the hotkey row while a new shortcut is being captured.
 pub fn settings(q: &str, cfg: &Config, recording: bool, notice: Option<&str>, has_recent: bool, update_note: &str) -> Vec<Item> {
-    let on = |b: bool| if b { "On" } else { "Off" }.to_string();
-    let cap = |s: &str| {
-        let mut c = s.chars();
-        c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-    };
+    use Text::*;
+    let tr = |message| cfg.language.text(message);
+    let on = |b: bool| tr(if b { On } else { Off }).to_string();
+    let option = |value: &str| i18n::setting_value(cfg.language, value);
     let hotkey_sub = match (recording, notice) {
-        (true, _) => "Press the new shortcut now. Esc cancels.".to_string(),
-        (false, Some(n)) => n.to_string(),
-        (false, None) => "The shortcut that opens Heimdall. Press Win alone to replace the Start menu, or Ctrl twice".to_string(),
+        (true, _) => tr(HotkeyRecord),
+        (false, Some(n)) => n,
+        (false, None) => tr(HotkeyDetail),
     };
-    let hotkey_value = if recording { "\u{2026}".to_string() } else { cfg.hotkey.clone() };
-    let rows: Vec<(&str, String, char, Setting, String)> = vec![
-        ("Hotkey", hotkey_sub, G_KEYBOARD, S::Hotkey, hotkey_value),
-        ("Start with Windows", "Open in the background when you sign in".into(), G_STARTUP, S::Autostart, on(cfg.start_with_windows)),
-        ("Tray icon", "Show Heimdall in the notification area".into(), G_TRAY, S::Tray, on(cfg.tray)),
-        ("Theme", "System, dark or light".into(), G_THEME, S::Theme, cap(&cfg.theme)),
-        ("Glass", "Liquid, auto (follow Windows transparency) or solid".into(), G_GLASS, S::Glass, cap(&cfg.glass)),
-        ("Shadow", "Normal, soft or off".into(), G_SHADOW, S::Shadow, cap(&cfg.shadow)),
-        ("Corners", "Round, Windows (like Windows 11) or square".into(), G_CORNERS, S::Corners, cap(&cfg.corners)),
-        ("Animations", "Turn off to make everything appear instantly".into(), G_ANIM, S::Animations, on(cfg.animations)),
-        ("Recent items", "Show recent files when the search box is empty".into(), G_RECENT, S::Recent, on(cfg.show_recent)),
-        ("Recent items shown", "Pinned and recent items listed before you type".into(), G_RECENT, S::RecentRows, cfg.max_recent.clamp(3, 14).to_string()),
-        ("Search results shown", "Results listed at once while searching; scroll for more".into(), G_LIST, S::SearchRows, cfg.max_results.clamp(3, 14).to_string()),
-        ("Clear search on close", "Open with an empty search box every time".into(), G_CLEAR, S::ClearOnClose, on(cfg.clear_on_close)),
-        ("Close after copying a path", "Ctrl+C or Copy path closes Heimdall so you can paste right away".into(), G_COPY, S::CloseOnCopy, on(cfg.close_on_copy)),
-        ("Game mode", "Release the hotkey while a fullscreen game has focus".into(), G_GAME, S::GameMode, on(cfg.game_mode)),
-        ("Updates", update_note.into(), G_UPDATE, S::Updates, cap(&cfg.updates)),
+    let hotkey_value = if recording {
+        "…"
+    } else if crate::config::is_double_ctrl(&cfg.hotkey) {
+        tr(DoubleCtrl)
+    } else {
+        &cfg.hotkey
+    };
+    let rows = [
+        (Hotkey, hotkey_sub, G_KEYBOARD, S::Hotkey, hotkey_value.into()),
+        (Language, tr(LanguageDetail), G_GLOBE, S::Language, cfg.language.name().into()),
+        (Autostart, tr(AutostartDetail), G_STARTUP, S::Autostart, on(cfg.start_with_windows)),
+        (Tray, tr(TrayDetail), G_TRAY, S::Tray, on(cfg.tray)),
+        (Theme, tr(ThemeDetail), G_THEME, S::Theme, option(&cfg.theme)),
+        (Glass, tr(GlassDetail), G_GLASS, S::Glass, option(&cfg.glass)),
+        (Shadow, tr(ShadowDetail), G_SHADOW, S::Shadow, option(&cfg.shadow)),
+        (Corners, tr(CornersDetail), G_CORNERS, S::Corners, option(&cfg.corners)),
+        (Animations, tr(AnimationsDetail), G_ANIM, S::Animations, on(cfg.animations)),
+        (Recent, tr(RecentDetail), G_RECENT, S::Recent, on(cfg.show_recent)),
+        (RecentRows, tr(RecentRowsDetail), G_RECENT, S::RecentRows, cfg.max_recent.clamp(3, 14).to_string()),
+        (SearchRows, tr(SearchRowsDetail), G_LIST, S::SearchRows, cfg.max_results.clamp(3, 14).to_string()),
+        (ClearOnClose, tr(ClearOnCloseDetail), G_CLEAR, S::ClearOnClose, on(cfg.clear_on_close)),
+        (CloseOnCopy, tr(CloseOnCopyDetail), G_COPY, S::CloseOnCopy, on(cfg.close_on_copy)),
+        (GameMode, tr(GameModeDetail), G_GAME, S::GameMode, on(cfg.game_mode)),
+        (Updates, update_note, G_UPDATE, S::Updates, option(&cfg.updates)),
     ];
     let mut out = Vec::new();
-    for (title, sub, glyph, setting, value) in rows {
+    for (message, sub, glyph, setting, value) in rows {
+        let title = tr(message);
         let hit = if q.trim().is_empty() { Some((0, Vec::new())) } else { fuzzy_words(q, &Target::new(title)) };
         let Some((_, pos)) = hit else { continue };
         let mut it = Item::new(title, sub, Kind::Setting, Icon::Glyph(glyph), Action::Heimdall(Internal::Set(setting)))
-            .with_key(format!("set:{title}"));
+            .with_key(setting.key());
         it.hl = ranges16(title, &pos);
         it.value = value;
         out.push(it);
     }
-    let clear = "Clear recent items";
+    let clear = tr(ClearRecent);
     if q.trim().is_empty() || fuzzy_words(q, &Target::new(clear)).is_some() {
         let mut it = Item::new(
             clear,
-            "Forget recently opened files and folders. Pinned items stay",
+            tr(ClearRecentDetail),
             Kind::Setting,
             Icon::Glyph(G_RECENT),
             Action::Heimdall(Internal::ClearRecent),
         )
         .with_key("set:clear");
-        it.value = if has_recent { "Clear".into() } else { "Empty".into() };
+        it.value = tr(if has_recent { Clear } else { Empty }).into();
         out.push(it);
     }
-    let edit = "Open config file";
+    let edit = tr(OpenConfig);
     if q.trim().is_empty() || fuzzy_words(q, &Target::new(edit)).is_some() {
         out.push(
-            Item::new(edit, "Width, excluded folders, web searches and more", Kind::Setting, Icon::Glyph(G_EDIT), Action::Heimdall(Internal::EditConfig))
+            Item::new(edit, tr(OpenConfigDetail), Kind::Setting, Icon::Glyph(G_EDIT), Action::Heimdall(Internal::EditConfig))
                 .with_key("set:config"),
         );
     }
@@ -686,6 +701,21 @@ mod tests {
         let mut out = Vec::new();
         win_settings(q, &mut out);
         out.into_iter().map(|i| i.title).collect()
+    }
+
+    #[test]
+    fn settings_filter_matches_localized_titles_and_preserves_row_keys() {
+        let mut cfg = Config::default();
+        let english = settings("theme", &cfg, false, None, true, "");
+        let key = S::Theme.key();
+        assert!(english.iter().any(|row| row.key == key && row.title == "Theme"));
+
+        cfg.language = Locale::Chinese;
+        let chinese = settings("主题", &cfg, false, None, true, "");
+        let theme = chinese.iter().find(|row| row.key == key).unwrap();
+        assert_eq!(theme.title, "主题");
+        assert_eq!(theme.value, "跟随系统");
+        assert_eq!(theme.hl, vec![(0, 2)]);
     }
 
     #[test]

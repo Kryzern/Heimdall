@@ -7,6 +7,7 @@ use std::time::SystemTime;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub language: crate::i18n::Locale,
     /// Global hotkey, e.g. "Alt+Space", "F5", "Ctrl+Shift+K", "Double Ctrl"
     /// (Ctrl pressed twice), or "Win" to open Heimdall instead of the Start menu.
     pub hotkey: String,
@@ -65,6 +66,7 @@ impl Default for Config {
     fn default() -> Self {
         let web = |key: &str, name: &str, url: &str| WebSearch { key: key.into(), name: name.into(), url: url.into() };
         Config {
+            language: Default::default(),
             hotkey: "Alt+Space".into(),
             passthrough: Vec::new(),
             game_mode: true,
@@ -101,6 +103,7 @@ const HEADER: &str = "\
 # Most of these can also be changed from Heimdall itself: type `settings`.
 #
 # hotkey       e.g. \"Alt+Space\", \"F5\", \"Ctrl+Shift+K\", \"Double Ctrl\", or \"Win\" to replace the Start menu
+# language     \"en\" | \"zh-CN\"
 # passthrough  apps where the hotkey keeps its normal meaning, e.g. [\"chrome.exe\"]
 # game_mode    release the hotkey while a fullscreen game or video has focus
 # theme        \"system\" | \"dark\" | \"light\"
@@ -319,5 +322,17 @@ mod tests {
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.hotkey, "Alt+Space");
         assert_eq!(back.web.len(), 5);
+    }
+
+    #[test]
+    fn settings_language_is_backward_compatible_and_persisted() {
+        let mut cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.language.name(), "English");
+        cfg.language = cfg.language.next();
+        let saved = toml::to_string(&cfg).unwrap();
+        let reopened: Config = toml::from_str(&saved).unwrap();
+        assert_eq!(reopened.language.name(), "简体中文");
+        let unknown: Config = toml::from_str("language = \"unknown\"").unwrap();
+        assert_eq!(unknown.language.name(), "English");
     }
 }

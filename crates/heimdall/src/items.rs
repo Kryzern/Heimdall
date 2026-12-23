@@ -81,6 +81,7 @@ pub enum Internal {
 /// Options on the settings page. Enter changes the selected one in place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
+    Language,
     Hotkey,
     Autostart,
     Tray,
@@ -96,6 +97,12 @@ pub enum Setting {
     SearchRows,
     RecentRows,
     Updates,
+}
+
+impl Setting {
+    pub fn key(self) -> String {
+        format!("set:{self:?}")
+    }
 }
 
 #[derive(Clone, Debug)]

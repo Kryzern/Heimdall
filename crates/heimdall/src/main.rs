@@ -11,6 +11,7 @@ mod files;
 mod flow;
 mod gfx;
 mod history;
+mod i18n;
 mod items;
 mod menu;
 mod platform;
@@ -69,6 +70,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_ACTIVATE as isize);
+    }
+    // Focus can change synchronously while App is already borrowed. Keep the
+    // system caret lifecycle here so IMEs always have a native caret to locate.
+    match msg {
+        WM_SETFOCUS => {
+            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(h);
+            CreateCaret(h, None, 1, (24 * dpi / 96).max(1) as i32).ok();
+        }
+        WM_KILLFOCUS => {
+            DestroyCaret().ok();
+        }
+        _ => {}
     }
     match with_app(|app| app.handle(msg, wp, lp)).flatten() {
         Some(r) => r,
