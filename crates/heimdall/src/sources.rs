@@ -536,7 +536,7 @@ pub fn settings(q: &str, cfg: &Config, recording: bool, notice: Option<&str>, ha
         ("Christmas mode", "Snow falls in the search window. Stays on until you turn it off".into(), G_CHRISTMAS, S::Christmas, on(cfg.christmas)),
         ("Recent items", "Show recent files when the search box is empty".into(), G_RECENT, S::Recent, on(cfg.show_recent)),
         ("Recent items shown", "Pinned and recent items listed before you type".into(), G_RECENT, S::RecentRows, cfg.max_recent.clamp(3, 14).to_string()),
-        ("Search results shown", "Results listed at once while searching; scroll for more".into(), G_LIST, S::SearchRows, cfg.max_results.clamp(3, 14).to_string()),
+        ("Search results shown", "At least 11, to fill the window next to the details; scroll for more".into(), G_LIST, S::SearchRows, cfg.max_results.clamp(3, 14).to_string()),
         ("Clear search on close", "Open with an empty search box every time".into(), G_CLEAR, S::ClearOnClose, on(cfg.clear_on_close)),
         ("Close after copying a path", "Ctrl+C or Copy path closes Heimdall so you can paste right away".into(), G_COPY, S::CloseOnCopy, on(cfg.close_on_copy)),
         ("Game mode", "Release the hotkey while a fullscreen game has focus".into(), G_GAME, S::GameMode, on(cfg.game_mode)),

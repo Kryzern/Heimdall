@@ -777,7 +777,14 @@ impl App {
     fn max_rows(&self) -> usize {
         let n = if self.mode == Mode::Recent { self.cfg.max_recent } else { self.cfg.max_results };
         // A limit raised while open applies from the next open, when the window is resized.
-        n.clamp(3, 14).min(self.rows_cap)
+        let n = n.clamp(3, 14).min(self.rows_cap);
+        if self.mode != Mode::Recent && self.pane_wanted() {
+            // Beside the details pane, fill its height: no gap under the list.
+            let room = PANE_MIN_H - BAR - 2.0 * PAD - self.header_h();
+            n.max((room / ROW) as usize)
+        } else {
+            n
+        }
     }
 
     fn refresh(&mut self) {
@@ -1182,6 +1189,10 @@ impl App {
     fn toggle_preview(&mut self) {
         self.preview_on = !self.preview_on;
         self.sync_pane();
+        // The pane changes how many rows fit.
+        self.scroll = self.scroll.min(self.items.len() - self.visible_rows());
+        self.ensure_visible();
+        self.sel_y.target = self.sel_target();
         self.height.target = self.target_height();
         self.preview_req = None;
         self.load_preview();
