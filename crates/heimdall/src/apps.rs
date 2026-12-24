@@ -2,6 +2,7 @@
 //! uses. That covers classic desktop apps and Store/UWP apps in one list.
 
 use crate::items::Target;
+use crate::uninstall::{self, Uninstall};
 use windows::core::{w, GUID, PWSTR};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::*;
@@ -13,6 +14,7 @@ pub struct App {
     pub id: String,
     /// Real executable / shortcut path when one can be resolved.
     pub path: Option<String>,
+    pub uninstall: Option<Uninstall>,
     pub target: Target,
 }
 
@@ -99,6 +101,7 @@ pub fn applets() -> Vec<Applet> {
 /// Enumerate apps. Call on a thread with COM initialised.
 pub fn enumerate() -> Vec<App> {
     let mut out = Vec::new();
+    let installed = uninstall::entries();
     unsafe {
         let folder = match SHCreateItemFromParsingName::<_, _, IShellItem>(w!("shell:AppsFolder"), None) {
             Ok(f) => f,
@@ -131,7 +134,8 @@ pub fn enumerate() -> Vec<App> {
                     continue;
                 }
                 let path = resolve(&id).or_else(|| (id.contains(":\\")).then(|| id.clone()));
-                out.push(App { target: Target::new(&name), name, id, path });
+                let uninstall = uninstall::find(&name, &id, path.as_deref(), &installed);
+                out.push(App { target: Target::new(&name), name, id, path, uninstall });
             }
         }
     }

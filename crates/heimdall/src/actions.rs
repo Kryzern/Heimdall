@@ -17,31 +17,65 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// thread; Windows shows its own error if the target can't be opened.
 /// Call it while Heimdall still has the foreground, before hiding.
 pub fn open_async(target: &str, admin: bool) {
+    let t = target.to_string();
+    run_async(Box::new(move || {
+        if !open(&t, admin) {
+            crate::log(format!("open failed: {t}"));
+        }
+    }));
+}
+
+type Task = Box<dyn FnOnce() + Send>;
+
+/// Run shell work on the launcher thread, after handing our foreground rights
+/// to whatever it opens: once our window hides we lose them, and the new
+/// window would open behind (or not come forward at all).
+fn run_async(task: Task) {
     use std::sync::mpsc::{channel, Sender};
     use std::sync::{Mutex, OnceLock};
-    static LAUNCHER: OnceLock<Mutex<Sender<(String, bool)>>> = OnceLock::new();
-    // Hand our foreground rights to whatever gets launched; once our window
-    // hides we lose them and the new window could open behind.
+    static LAUNCHER: OnceLock<Mutex<Sender<Task>>> = OnceLock::new();
     unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX).ok() };
     let tx = LAUNCHER.get_or_init(|| {
-        let (tx, rx) = channel::<(String, bool)>();
+        let (tx, rx) = channel::<Task>();
         std::thread::Builder::new()
             .name("launch".into())
             .spawn(move || {
                 use windows::Win32::System::Com::*;
                 unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok().ok() };
-                for (t, admin) in rx {
-                    if !open(&t, admin) {
-                        crate::log(format!("open failed: {t}"));
-                    }
+                for task in rx {
+                    task();
                 }
             })
             .ok();
         Mutex::new(tx)
     });
-    if tx.lock().unwrap().send((target.to_string(), admin)).is_err() {
-        open(target, admin);
+    if let Err(e) = tx.lock().unwrap().send(task) {
+        (e.0)();
     }
+}
+
+/// Start an app's uninstaller without blocking the UI thread.
+pub fn uninstall_async(u: crate::uninstall::Uninstall) {
+    run_async(Box::new(move || {
+        if !crate::uninstall::run(&u) {
+            crate::log(format!("uninstall didn't start: {} ({} {})", u.name, u.target, u.args));
+        }
+    }));
+}
+
+/// Open Explorer with the item selected, brought to the front.
+pub fn reveal_async(path: &str) {
+    let p = path.to_string();
+    run_async(Box::new(move || {
+        // explorer.exe /select both opens the folder and takes the foreground
+        // rights we just handed over; fall back to the shell API.
+        let args = format!("/select,\"{p}\"");
+        let r = unsafe { ShellExecuteW(None, w!("open"), w!("explorer.exe"), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL) };
+        if r.0 as usize <= 32 {
+            crate::log(format!("reveal via explorer.exe failed: {p}"));
+            reveal(&p);
+        }
+    }));
 }
 
 pub fn open(target: &str, admin: bool) -> bool {
@@ -177,4 +211,50 @@ pub fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// Open Windows Terminal (or PowerShell) in a folder.
+pub fn terminal_async(dir: &str) {
+    // A trailing backslash would escape the closing quote: "C:\" -> "C:\."
+    let mut d = dir.to_string();
+    if d.ends_with('\\') {
+        d.push('.');
+    }
+    run_async(Box::new(move || {
+        let args = format!("-d \"{d}\"");
+        let r = unsafe { ShellExecuteW(None, w!("open"), w!("wt.exe"), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL) };
+        if r.0 as usize <= 32 {
+            unsafe { ShellExecuteW(None, w!("open"), w!("powershell.exe"), PCWSTR::null(), &HSTRING::from(d.as_str()), SW_SHOWNORMAL) };
+        }
+    }));
+}
+
+/// Put the file itself on the clipboard, to paste in Explorer or a chat app.
+pub fn copy_file(path: &str) -> bool {
+    use windows::Win32::System::Ole::{OleFlushClipboard, OleSetClipboard};
+    unsafe {
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path), None) else {
+            return false;
+        };
+        let Ok(data) = item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject) else {
+            return false;
+        };
+        OleSetClipboard(&data).is_ok() && OleFlushClipboard().is_ok()
+    }
+}
+
+/// End the program that owns a window.
+pub fn kill_window_process(hwnd: isize) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
+        let ok = TerminateProcess(h, 1).is_ok();
+        CloseHandle(h).ok();
+        ok
+    }
 }

@@ -5,7 +5,7 @@ use crate::apps::{App as AppEntry, Applet};
 use crate::config::{self, Config};
 use crate::edit::Edit;
 use crate::files::FileSearch;
-use crate::gfx::{caret_x, layout_width, Color, GlassParams, Gfx, Rect};
+use crate::gfx::{caret_x, layout_height, layout_width, Color, GlassParams, Gfx, Rect};
 use crate::history::History;
 use crate::items::*;
 use crate::menu::{self, Menu, Tray};
@@ -24,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_APP_SHOW: u32 = WM_APP + 2;
 const TIMER_CARET: usize = 2;
+/// Longest the details pane keeps the old row while the new one's preview loads.
+const TIMER_PANE: usize = 3;
 const HOTKEY_ID: i32 = 1;
 
 // Layout, in DIPs.
@@ -32,7 +34,12 @@ const BAR: f32 = 60.0;
 const ROW: f32 = 48.0;
 const PAD: f32 = 6.0;
 const HEADER: f32 = 26.0;
-const PREVIEW: f32 = 340.0;
+const PREVIEW: f32 = 320.0;
+/// The details pane needs this much height for its icon, info and actions.
+const PANE_MIN_H: f32 = 600.0;
+const ACT_ROW: f32 = 30.0;
+/// How far down the screen the window opens (0 = top, 0.5 = middle).
+const TOP_FRACTION: f32 = 0.28;
 const RADIUS: f32 = 22.0;
 const ICON: f32 = 30.0;
 const MENU_W: f32 = 268.0;
@@ -49,6 +56,11 @@ const G_INFO: char = '\u{E946}';
 const G_CLOSE: char = '\u{E8BB}';
 const G_PIN: char = '\u{E718}';
 const G_UNPIN: char = '\u{E77A}';
+const G_TERMINAL: char = '\u{E756}';
+const G_RENAME: char = '\u{E8AC}';
+const G_FILE: char = '\u{E7C3}';
+const G_KILL: char = '\u{E74D}';
+const G_GLOBE: char = '\u{E774}';
 
 /// Things the action menu can do to a result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,10 +73,19 @@ enum Act {
     CopyPath,
     Properties,
     Close,
+    Terminal,
+    CopyName,
+    CopyFile,
+    Kill,
+    /// Search the query with the n-th of the configured web searches.
+    Web(usize),
+    RemoveShortcut,
+    /// Asks once more before it runs the app's uninstaller.
+    Uninstall,
 }
 
 /// (action, glyph, label, shortcut hint)
-type MenuRow = (Act, char, &'static str, &'static str);
+type MenuRow = (Act, char, std::borrow::Cow<'static, str>, &'static str);
 
 /// The right-click menu. `None` rows are separators.
 struct ActionMenu {
@@ -232,6 +253,8 @@ pub struct App {
     indexer_stale: bool,
     user_moved: bool,
     confirm_key: Option<String>,
+    /// The app whose Uninstall was picked once, and when.
+    uninstall_ask: Option<(String, Instant)>,
     qid: u64,
     files_pending: bool,
 
@@ -248,8 +271,23 @@ pub struct App {
     icon_pending: HashSet<String>,
 
     preview_on: bool,
-    preview: Option<PreviewView>,
+    /// Previews loaded since the window opened, by path.
+    previews: HashMap<String, PreviewView>,
+    /// The row the details pane shows. It stays on the old row until the new
+    /// one's preview is ready, so switching doesn't flash an empty pane.
+    shown: Option<Item>,
+    pane_fade: Spring,
+    /// What the falling snow's clock counts from.
+    snow_start: Instant,
     preview_req: Option<String>,
+    /// Action buttons in the details pane as last drawn: (rect, index).
+    pane_hits: std::cell::RefCell<Vec<(Rect, usize)>>,
+    pane_hover: Option<usize>,
+    pane_press: Option<usize>,
+    /// The row under the pointer, highlighted but not selected.
+    hover_row: Option<usize>,
+    /// The last click on a row, to tell a double-click.
+    last_click: Option<(Instant, usize)>,
 
     height: Spring,
     sel_y: Spring,
@@ -333,6 +371,7 @@ impl App {
             indexer_stale: false,
             user_moved: false,
             confirm_key: None,
+            uninstall_ask: None,
             qid: 0,
             files_pending: false,
             apps: Vec::new(),
@@ -347,8 +386,16 @@ impl App {
             icons: HashMap::new(),
             icon_pending: HashSet::new(),
             preview_on: false,
-            preview: None,
+            previews: HashMap::new(),
+            shown: None,
+            pane_fade: Spring::new(1.0, 520.0, 1.0),
+            snow_start: Instant::now(),
             preview_req: None,
+            pane_hits: Default::default(),
+            pane_hover: None,
+            pane_press: None,
+            hover_row: None,
+            last_click: None,
             height: Spring::new(BAR, 420.0, 0.88),
             sel_y: Spring::new(0.0, 560.0, 0.80),
             opacity: Spring::new(0.0, 320.0, 1.0),
@@ -507,11 +554,14 @@ impl App {
         let w = self.cfg.width.clamp(480.0, 1200.0);
         self.rows_cap = self.cfg.max_results.max(self.cfg.max_recent).clamp(3, 14);
         let rows = self.rows_cap as f32;
-        let ww = ((w + PREVIEW + 2.0 * M) * s).ceil() as i32;
-        let wh = ((BAR + 2.0 * PAD + HEADER + ROW * rows + 2.0 * M) * s).ceil() as i32;
+        let ww = ((w + 2.0 * M) * s).ceil() as i32;
+        let wh = ((self.max_inner_h(rows) + 2.0 * M) * s).ceil() as i32;
         let work = mon.work;
         let x = work.left + ((work.right - work.left) - ((w + 2.0 * M) * s) as i32) / 2;
-        let y = work.top + ((work.bottom - work.top) as f32 * 0.17) as i32 - (M * s) as i32;
+        let y = work.top + ((work.bottom - work.top) as f32 * TOP_FRACTION) as i32 - (M * s) as i32;
+        // On a short screen, open higher rather than run off the bottom.
+        let lowest = work.bottom - ((self.max_inner_h(rows) + M + 8.0) * s) as i32;
+        let y = y.min(lowest).max(work.top - (M * s) as i32);
         self.win = (x, y, ww as u32, wh as u32);
 
         // Capture what is behind us while we are still hidden.
@@ -534,10 +584,12 @@ impl App {
             self.edit.select_all();
         }
         self.preview_on = false;
-        self.pw.snap(0.0);
+        self.pane_hover = None;
+        self.pane_press = None;
         self.confirm_key = None;
         self.mouse_last = (i32::MIN, i32::MIN);
         self.refresh();
+        self.pw.snap(self.pw.target);
         self.height.snap(self.target_height());
         self.sel_y.snap(self.sel_target());
         if self.cfg.animations {
@@ -585,8 +637,10 @@ impl App {
         if let Some(g) = self.gfx.as_mut() {
             g.set_backdrop(None);
         }
-        self.preview = None;
+        self.previews.clear();
+        self.shown = None;
         self.preview_req = None;
+        unsafe { KillTimer(Some(self.hwnd), TIMER_PANE).ok() };
         self.history.save();
         self.settings_page = false;
         self.thumb_grab = None;
@@ -723,13 +777,21 @@ impl App {
     fn max_rows(&self) -> usize {
         let n = if self.mode == Mode::Recent { self.cfg.max_recent } else { self.cfg.max_results };
         // A limit raised while open applies from the next open, when the window is resized.
-        n.clamp(3, 14).min(self.rows_cap)
+        let n = n.clamp(3, 14).min(self.rows_cap);
+        if self.mode != Mode::Recent && self.pane_wanted() {
+            // Beside the details pane, fill its height: no gap under the list.
+            let room = PANE_MIN_H - BAR - 2.0 * PAD - self.header_h();
+            n.max((room / ROW) as usize)
+        } else {
+            n
+        }
     }
 
     fn refresh(&mut self) {
         self.qid += 1;
         self.menu = None;
         self.confirm_key = None;
+        self.uninstall_ask = None;
         self.user_moved = false;
         let q = self.edit.text.clone();
         if self.settings_page {
@@ -809,6 +871,8 @@ impl App {
         all.retain(|it| it.key.is_empty() || seen.insert(it.key.clone()));
         all.truncate(60);
         self.items = all;
+        self.hover_row = None;
+        self.last_click = None;
         self.sel = keep
             .and_then(|k| self.items.iter().position(|i| i.key == k))
             .unwrap_or(0)
@@ -817,6 +881,7 @@ impl App {
             self.scroll = 0;
         }
         self.ensure_visible();
+        self.sync_pane();
         self.height.target = self.target_height();
         self.sel_y.target = self.sel_target();
         if reset {
@@ -849,15 +914,21 @@ impl App {
                     self.icons.insert(key, bmp);
                     self.kick();
                 }
-                Done::Preview(p) => {
-                    if self.preview_req.as_deref() != Some(p.path.as_str()) {
-                        continue;
-                    }
+                Done::Preview(mut p) => {
                     let bmp = p
                         .image
                         .as_ref()
                         .and_then(|i| Some((self.gfx.as_ref()?.create_bitmap(&i.px, i.w, i.h)?, i.w, i.h)));
-                    self.preview = Some(PreviewView { data: p, bmp });
+                    // The bitmap holds the pixels now.
+                    p.image = None;
+                    let path = p.path.clone();
+                    if self.previews.len() >= 64 {
+                        self.previews.clear();
+                    }
+                    self.previews.insert(path.clone(), PreviewView { data: p, bmp });
+                    if self.preview_req.as_deref() == Some(path.as_str()) && !self.shown_is_selected() {
+                        self.show_selected();
+                    }
                     self.kick();
                 }
                 Done::Apps(apps, applets) => {
@@ -892,8 +963,42 @@ impl App {
 
     // ---- geometry ----------------------------------------------------------
 
-    fn panel_w(&self) -> f32 {
+    /// The whole window panel: search bar across the top.
+    fn total_w(&self) -> f32 {
         self.cfg.width.clamp(480.0, 1200.0)
+    }
+
+    /// The results list: the panel minus the details pane while it's out.
+    fn panel_w(&self) -> f32 {
+        self.total_w() - self.pw.x.clamp(0.0, PREVIEW)
+    }
+
+    /// Tallest the panel can get: the most rows, or the details pane.
+    fn max_inner_h(&self, rows: f32) -> f32 {
+        (BAR + 2.0 * PAD + HEADER + ROW * rows).max(PANE_MIN_H)
+    }
+
+    /// Show the details pane: while searching, or when the preview is asked for.
+    fn pane_wanted(&self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        self.preview_on || matches!(self.mode, Mode::Normal | Mode::Windows | Mode::Path)
+    }
+
+    fn sync_pane(&mut self) {
+        self.pw.target = if self.pane_wanted() { PREVIEW } else { 0.0 };
+    }
+
+    /// The file the details pane describes: the row's path, or a window's program.
+    fn detail_path(it: &Item) -> Option<String> {
+        if let Some(p) = &it.path {
+            return Some(p.clone());
+        }
+        match (&it.action, &it.icon) {
+            (Action::Window(_), Icon::Shell(p)) if !p.starts_with("shell:") => Some(p.clone()),
+            _ => None,
+        }
     }
 
     fn visible_rows(&self) -> usize {
@@ -917,7 +1022,12 @@ impl App {
         if n == 0 {
             BAR
         } else {
-            BAR + PAD * 2.0 + self.header_h() + n as f32 * ROW
+            let list = BAR + PAD * 2.0 + self.header_h() + n as f32 * ROW;
+            if self.pw.target > 0.0 {
+                list.max(PANE_MIN_H)
+            } else {
+                list
+            }
         }
     }
 
@@ -1008,34 +1118,84 @@ impl App {
     }
 
     fn shape_rect(&self) -> Rect {
-        Rect::new(M, M, self.panel_w() + self.pw.x.max(0.0), self.height.x)
+        Rect::new(M, M, self.total_w(), self.height.x)
     }
 
     // ---- preview -----------------------------------------------------------
 
     fn load_preview(&mut self) {
-        if !self.preview_on {
+        self.pane_hover = None;
+        if !self.shown_is_selected() {
+            self.uninstall_ask = None;
+        }
+        if self.pw.target <= 0.0 {
             return;
         }
-        let path = self.items.get(self.sel).and_then(|i| i.path.clone());
-        if path == self.preview_req {
+        let Some(it) = self.items.get(self.sel) else {
+            self.shown = None;
+            return;
+        };
+        if self.shown_is_selected() {
             return;
         }
-        self.preview = None;
-        self.preview_req = path.clone();
-        if let Some(p) = path {
-            let px = ((PREVIEW - 40.0) * self.scale) as u32;
-            self.fast.send(Job::Preview { path: p, px });
+        match Self::detail_path(it) {
+            Some(p) if !self.previews.contains_key(&p) => {
+                if self.preview_req.as_deref() != Some(p.as_str()) {
+                    self.preview_req = Some(p.clone());
+                    let px = ((PREVIEW - 40.0) * self.scale) as u32;
+                    self.fast.send(Job::Preview { path: p, px });
+                }
+                if self.shown.is_none() {
+                    self.show_selected();
+                } else {
+                    // Keep the old row up until the preview arrives, briefly.
+                    unsafe { SetTimer(Some(self.hwnd), TIMER_PANE, 150, None) };
+                }
+            }
+            path => {
+                self.preview_req = path;
+                self.show_selected();
+            }
         }
+    }
+
+    /// Is the details pane showing the selected row?
+    fn shown_is_selected(&self) -> bool {
+        match (&self.shown, self.items.get(self.sel)) {
+            (Some(a), Some(b)) => a.key == b.key && a.title == b.title && a.path == b.path,
+            _ => false,
+        }
+    }
+
+    /// Switch the details pane to the selected row, fading it in.
+    fn show_selected(&mut self) {
+        unsafe { KillTimer(Some(self.hwnd), TIMER_PANE).ok() };
+        let had = self.shown.is_some();
+        self.shown = self.items.get(self.sel).cloned();
+        if had && self.cfg.animations {
+            self.pane_fade.snap(0.3);
+            self.pane_fade.target = 1.0;
+        } else {
+            self.pane_fade.snap(1.0);
+        }
+        self.kick();
+    }
+
+    fn shown_preview(&self) -> Option<&PreviewView> {
+        let p = Self::detail_path(self.shown.as_ref()?)?;
+        self.previews.get(&p)
     }
 
     fn toggle_preview(&mut self) {
         self.preview_on = !self.preview_on;
-        self.pw.target = if self.preview_on { PREVIEW } else { 0.0 };
-        if self.preview_on {
-            self.preview_req = None;
-            self.load_preview();
-        }
+        self.sync_pane();
+        // The pane changes how many rows fit.
+        self.scroll = self.scroll.min(self.items.len() - self.visible_rows());
+        self.ensure_visible();
+        self.sel_y.target = self.sel_target();
+        self.height.target = self.target_height();
+        self.preview_req = None;
+        self.load_preview();
         self.kick();
     }
 
@@ -1057,7 +1217,7 @@ impl App {
                     actions::open_async(t, true);
                 } else if ctrl {
                     if let Some(p) = it.path.as_deref() {
-                        actions::reveal(p);
+                        actions::reveal_async(p);
                     }
                 } else {
                     actions::open_async(target, false);
@@ -1073,8 +1233,23 @@ impl App {
             Action::Window(h) => actions::switch_to(*h),
             Action::Heimdall(cmd) => hide = self.internal(*cmd),
             Action::Insert(s) => {
+                // From the settings page too: Shortcuts lists them in search.
+                self.settings_page = false;
                 self.edit.set(s);
                 self.refresh();
+                return;
+            }
+            Action::AddShortcut(key, target) => {
+                self.cfg.shortcuts.retain(|s| !s.key.eq_ignore_ascii_case(key));
+                self.cfg.shortcuts.push(config::Shortcut { key: key.clone(), target: target.clone() });
+                self.save_config();
+                // Show it working: the word now brings up its target.
+                self.edit.set(key);
+                self.refresh();
+                return;
+            }
+            Action::RemoveShortcut(key) => {
+                self.remove_shortcut(key);
                 return;
             }
             Action::Note(text) => {
@@ -1087,12 +1262,19 @@ impl App {
                 }
             }
         }
-        if !matches!(it.action, Action::Window(_) | Action::Heimdall(_) | Action::Note(_)) {
+        if !matches!(it.action, Action::Window(_) | Action::Heimdall(_) | Action::Note(_) | Action::AddShortcut(..) | Action::RemoveShortcut(_)) {
             self.history.record(&q, &it);
         }
         if hide {
             self.hide();
         }
+    }
+
+    fn remove_shortcut(&mut self, key: &str) {
+        self.cfg.shortcuts.retain(|s| !s.key.eq_ignore_ascii_case(key));
+        self.save_config();
+        self.edit.set("shortcut ");
+        self.refresh();
     }
 
     /// Returns whether the window should hide afterwards.
@@ -1240,6 +1422,7 @@ impl App {
             Setting::Shadow => cycle(&mut c.shadow, &["normal", "soft", "off"]),
             Setting::Corners => cycle(&mut c.corners, &["round", "windows", "square"]),
             Setting::Animations => c.animations = !c.animations,
+            Setting::Christmas => c.christmas = !c.christmas,
             Setting::Recent => c.show_recent = !c.show_recent,
             Setting::ClearOnClose => c.clear_on_close = !c.clear_on_close,
             Setting::CloseOnCopy => c.close_on_copy = !c.close_on_copy,
@@ -1340,39 +1523,7 @@ impl App {
             }
         };
         let Some(it) = self.items.get(self.sel).cloned() else { return };
-        let mut rows: Vec<Option<MenuRow>> = Vec::new();
-        match &it.action {
-            Action::Window(_) => {
-                rows.push(Some((Act::Open, G_OPEN, "Switch to", "\u{21B5}")));
-                rows.push(Some((Act::Close, G_CLOSE, "Close window", "")));
-            }
-            Action::Open(target) => {
-                rows.push(Some((Act::Open, G_OPEN, if it.kind == Kind::App { "Launch" } else { "Open" }, "\u{21B5}")));
-                let ext = it.path.as_deref().unwrap_or(target).rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-                if it.kind == Kind::App || matches!(ext.as_deref(), Some("exe" | "lnk" | "bat" | "cmd" | "msi" | "msc")) {
-                    rows.push(Some((Act::Admin, G_ADMIN, "Run as administrator", "Ctrl+Shift+\u{21B5}")));
-                }
-                if it.path.is_some() {
-                    rows.push(Some((Act::Location, G_FOLDER, "Open file location", "Ctrl+\u{21B5}")));
-                }
-                if it.kind == Kind::File {
-                    rows.push(Some((Act::OpenWith, G_OPEN_WITH, "Open with\u{2026}", "")));
-                }
-                if !it.key.is_empty() {
-                    rows.push(Some(if self.history.pinned(&it.key) {
-                        (Act::Pin, G_UNPIN, "Unpin", "")
-                    } else {
-                        (Act::Pin, G_PIN, "Pin to top", "")
-                    }));
-                }
-                if it.path.is_some() {
-                    rows.push(None);
-                    rows.push(Some((Act::CopyPath, G_COPY, "Copy path", "Ctrl+C")));
-                    rows.push(Some((Act::Properties, G_INFO, "Properties", "Alt+\u{21B5}")));
-                }
-            }
-            _ => return,
-        }
+        let Some(rows) = self.menu_rows(&it) else { return };
         let h = menu_height(&rows);
         let win_h = self.win.3 as f32 / self.scale;
         let x = anchor.0.min(M + self.panel_w() - MENU_W - 8.0).max(M + 8.0);
@@ -1383,8 +1534,120 @@ impl App {
         self.kick();
     }
 
+    /// The actions in the details pane: the menu's, or just the row's own verb.
+    fn pane_actions(&self, it: &Item) -> Vec<MenuRow> {
+        match self.menu_rows(it) {
+            Some(rows) => rows.into_iter().flatten().collect(),
+            None => vec![(Act::Open, G_OPEN, it.verb().into(), "")],
+        }
+    }
+
+    /// Run the selected row's n-th pane action (Ctrl+1 is the first).
+    fn run_pane_action(&mut self, n: usize) {
+        let Some(it) = self.items.get(self.sel).cloned() else { return };
+        if let Some((act, ..)) = self.pane_actions(&it).get(n) {
+            self.close_menu();
+            self.run_act(*act, &it);
+            self.kick();
+        }
+    }
+
+    fn uninstaller(&self, it: &Item) -> Option<&crate::uninstall::Uninstall> {
+        let id = it.key.strip_prefix("a:")?;
+        self.apps.iter().find(|a| a.id.to_lowercase() == id)?.uninstall.as_ref()
+    }
+
+    /// Uninstall was picked: ask the first time, run it the second. A quick
+    /// second press is a double-click, not an answer.
+    fn uninstall(&mut self, it: &Item) {
+        let limit = unsafe { GetDoubleClickTime() } as u128;
+        let sure = self.uninstall_ask.as_ref().is_some_and(|(k, t)| *k == it.key && t.elapsed().as_millis() > limit);
+        if !sure {
+            self.uninstall_ask = Some((it.key.clone(), Instant::now()));
+            return;
+        }
+        self.uninstall_ask = None;
+        if let Some(u) = self.uninstaller(it).cloned() {
+            actions::uninstall_async(u);
+            // Look at what's installed again on the next open.
+            self.apps_at = None;
+            self.hide();
+        }
+    }
+
+    /// What can be done to a row, `None` rows being separators.
+    fn menu_rows(&self, it: &Item) -> Option<Vec<Option<MenuRow>>> {
+        let mut rows: Vec<Option<MenuRow>> = Vec::new();
+        match &it.action {
+            Action::Window(_) => {
+                rows.push(Some((Act::Open, G_OPEN, ("Switch to").into(), "\u{21B5}")));
+                rows.push(Some((Act::Close, G_CLOSE, ("Close window").into(), "")));
+                rows.push(Some((Act::Kill, G_KILL, ("End process").into(), "")));
+            }
+            Action::Open(target) => {
+                rows.push(Some((Act::Open, G_OPEN, (if it.kind == Kind::App { "Launch" } else { "Open" }).into(), "\u{21B5}")));
+                let ext = it.path.as_deref().unwrap_or(target).rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+                if it.kind == Kind::App || matches!(ext.as_deref(), Some("exe" | "lnk" | "bat" | "cmd" | "msi" | "msc")) {
+                    rows.push(Some((Act::Admin, G_ADMIN, ("Run as administrator").into(), "Ctrl+Shift+\u{21B5}")));
+                }
+                if it.path.is_some() {
+                    rows.push(Some((Act::Location, G_FOLDER, ("Open file location").into(), "Ctrl+\u{21B5}")));
+                }
+                if matches!(it.kind, Kind::File | Kind::Folder) {
+                    rows.push(Some((Act::Terminal, G_TERMINAL, ("Open in Terminal").into(), "")));
+                }
+                if it.kind == Kind::File {
+                    rows.push(Some((Act::OpenWith, G_OPEN_WITH, ("Open with\u{2026}").into(), "")));
+                }
+                if !it.key.is_empty() {
+                    rows.push(Some(if self.history.pinned(&it.key) {
+                        (Act::Pin, G_UNPIN, ("Unpin").into(), "")
+                    } else {
+                        (Act::Pin, G_PIN, ("Pin to top").into(), "")
+                    }));
+                }
+                if it.path.is_some() {
+                    rows.push(None);
+                    rows.push(Some((Act::CopyPath, G_COPY, ("Copy path").into(), "Ctrl+C")));
+                    rows.push(Some((Act::CopyName, G_RENAME, ("Copy name").into(), "")));
+                    if matches!(it.kind, Kind::File | Kind::Folder) {
+                        rows.push(Some((Act::CopyFile, G_FILE, ("Copy file").into(), "")));
+                    }
+                    rows.push(Some((Act::Properties, G_INFO, ("Properties").into(), "Alt+\u{21B5}")));
+                }
+            }
+            Action::Url(_) if it.key.starts_with("s:") => {
+                rows.push(Some((Act::Open, G_OPEN, ("Open link").into(), "\u{21B5}")));
+            }
+            Action::Url(url) if it.kind == Kind::Web => {
+                rows.push(Some((Act::Open, G_OPEN, ("Search").into(), "\u{21B5}")));
+                // The same query with every other configured search.
+                for (i, w) in self.cfg.web.iter().enumerate() {
+                    let base = w.url.split("{q}").next().unwrap_or("");
+                    if !base.is_empty() && !url.starts_with(base) {
+                        rows.push(Some((Act::Web(i), G_GLOBE, format!("Search {}", w.name).into(), "")));
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if let Some(u) = self.uninstaller(it) {
+            let asked = self.uninstall_ask.as_ref().is_some_and(|(k, _)| *k == it.key);
+            // Name what goes: it can be a bigger program this app is part of.
+            let label = if asked { format!("Confirm: uninstall {}", u.name).into() } else { "Uninstall".into() };
+            rows.push(None);
+            rows.push(Some((Act::Uninstall, G_KILL, label, "")));
+        }
+        if it.key.starts_with("s:") {
+            rows.push(None);
+            rows.push(Some((Act::RemoveShortcut, G_KILL, ("Remove shortcut").into(), "")));
+        }
+        Some(rows)
+    }
+
     fn close_menu(&mut self) {
         if self.menu.take().is_some() {
+            self.uninstall_ask = None;
             self.kick();
         }
     }
@@ -1428,6 +1691,12 @@ impl App {
         let Some(m) = self.menu.take() else { return };
         if let Some(Some((act, ..))) = m.rows.get(i) {
             self.run_act(*act, &m.item);
+            // Uninstall asks in place: keep the menu up with the question.
+            if self.visible && *act == Act::Uninstall {
+                if let Some(rows) = self.menu_rows(&m.item) {
+                    self.menu = Some(ActionMenu { rows, ..m });
+                }
+            }
         }
         self.kick();
     }
@@ -1452,7 +1721,7 @@ impl App {
             }
             Act::Location => {
                 if let Some(p) = &path {
-                    actions::reveal(p);
+                    actions::reveal_async(p);
                     self.hide();
                 }
             }
@@ -1481,6 +1750,48 @@ impl App {
                 if let Some(p) = &path {
                     self.hide();
                     menu::properties(p);
+                }
+            }
+            Act::Terminal => {
+                if let Some(p) = &path {
+                    let dir = if it.kind == Kind::Folder { p.as_str() } else { platform::parent_dir(p) };
+                    actions::terminal_async(dir);
+                    self.hide();
+                }
+            }
+            Act::CopyName => {
+                if let Some(p) = &path {
+                    actions::copy_text(self.hwnd, platform::file_name(p));
+                    if self.cfg.close_on_copy {
+                        self.hide();
+                    }
+                }
+            }
+            Act::CopyFile => {
+                if let Some(p) = &path {
+                    if actions::copy_file(p) && self.cfg.close_on_copy {
+                        self.hide();
+                    }
+                }
+            }
+            Act::Kill => {
+                if let Action::Window(h) = it.action {
+                    actions::kill_window_process(h);
+                    self.instant_rows.retain(|r| !matches!(r.action, Action::Window(x) if x == h));
+                    self.merge(false);
+                }
+            }
+            Act::Web(i) => {
+                if let Some(w) = self.cfg.web.get(i) {
+                    let q = web_query(&self.edit.text, &self.cfg);
+                    actions::open_async(&w.url.replace("{q}", &actions::url_encode(&q)), false);
+                    self.hide();
+                }
+            }
+            Act::Uninstall => self.uninstall(it),
+            Act::RemoveShortcut => {
+                if let Some(key) = it.key.strip_prefix("s:") {
+                    self.remove_shortcut(key);
                 }
             }
             Act::Close => {
@@ -1515,17 +1826,21 @@ impl App {
         g.stroke_round(r, 13.0 * th.round, rim);
         let mut y = r.y + MENU_PAD;
         for (i, row) in m.rows.iter().enumerate() {
-            let Some((_, glyph, label, hint)) = row else {
+            let Some((act, glyph, label, hint)) = row else {
                 g.hline(r.x + 14.0, r.x + r.w - 14.0, y + MENU_SEP / 2.0, th.line);
                 y += MENU_SEP;
                 continue;
             };
             let selected = i == m.sel;
-            if selected {
+            let asking = *act == Act::Uninstall && self.uninstall_ask.is_some();
+            if asking {
+                g.fill_round(Rect::new(r.x + 6.0, y, r.w - 12.0, MENU_ROW), 8.0 * th.round, danger());
+            } else if selected {
                 g.fill_round(Rect::new(r.x + 6.0, y, r.w - 12.0, MENU_ROW), 8.0 * th.round, hover);
             }
-            g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 12.0, y, 26.0, MENU_ROW), if selected { th.text } else { th.sub });
-            g.text(label, &g.fonts.menu, Rect::new(r.x + 44.0, y, r.w - 44.0 - 96.0, MENU_ROW), th.text);
+            g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 12.0, y, 26.0, MENU_ROW), if asking { white } else if selected { th.text } else { th.sub });
+            let room = if hint.is_empty() { 14.0 } else { 96.0 };
+            g.text(label.as_ref(), &g.fonts.menu, Rect::new(r.x + 44.0, y, r.w - 44.0 - room, MENU_ROW), if asking { white } else { th.text });
             g.text(hint, &g.fonts.hint, Rect::new(r.x + r.w - 14.0 - 96.0, y, 96.0, MENU_ROW), th.faint);
             y += MENU_ROW;
         }
@@ -1658,6 +1973,11 @@ impl App {
                     return true;
                 }
                 b'P' => self.toggle_preview(),
+                // Ctrl+1..9: the details pane's actions.
+                d @ b'1'..=b'9' => {
+                    self.run_pane_action((d - b'1') as usize);
+                    return true;
+                }
                 // Vim-style: Ctrl+J down, Ctrl+K up.
                 b'J' => self.set_sel(self.sel + 1),
                 b'K' => self.set_sel(self.sel.saturating_sub(1)),
@@ -1672,6 +1992,11 @@ impl App {
             self.kick();
         }
         true
+    }
+
+    fn repeat_blocked(&self, vk: u16) -> bool {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        (ctrl && (0x31..=0x39).contains(&vk)) || (self.menu.is_some() && vk == VK_RETURN.0)
     }
 
     fn char_in(&mut self, c: char) {
@@ -1719,6 +2044,17 @@ impl App {
             self.drag_thumb(y - grab);
             return;
         }
+        let hit = self.pane_hit(x, y);
+        if hit != self.pane_hover {
+            self.pane_hover = hit;
+            self.kick();
+        }
+        if hit.is_some() {
+            if self.hover_row.take().is_some() {
+                self.kick();
+            }
+            return;
+        }
         if let Some(from) = self.moving_pin {
             self.move_pin(from, self.row_at_y(y));
             return;
@@ -1742,8 +2078,11 @@ impl App {
                 return;
             }
         }
-        if let Some(r) = self.row_at(x, y) {
-            self.set_sel(r);
+        // Hovering only highlights; a click selects.
+        let hov = self.row_at(x, y);
+        if hov != self.hover_row {
+            self.hover_row = hov;
+            self.kick();
         }
     }
 
@@ -1760,9 +2099,16 @@ impl App {
             self.hide();
             return;
         }
+        // The details pane sits right of the scrollbar: its buttons come first.
+        if let Some(i) = self.pane_hit(x, y) {
+            self.pane_press = Some(i);
+            unsafe { SetCapture(self.hwnd) };
+            return;
+        }
         if let Some((track, thumb)) = self.scrollbar() {
-            // A wider target than the bar itself.
-            if x >= track.x - 6.0 && y >= track.y && y <= track.y + track.h {
+            // A wider target than the bar itself, but not into the details pane.
+            let right = (track.x + track.w + 6.0).min(M + self.panel_w());
+            if x >= track.x - 6.0 && x <= right && y >= track.y && y <= track.y + track.h {
                 let grab = if y >= thumb.y && y <= thumb.y + thumb.h { y - thumb.y } else { thumb.h / 2.0 };
                 self.thumb_grab = Some(grab);
                 self.drag_thumb(y - grab);
@@ -1775,6 +2121,14 @@ impl App {
             self.press = Some((px, py, r));
             unsafe { SetCapture(self.hwnd) };
         }
+    }
+
+    /// Which details-pane action button is under a point.
+    fn pane_hit(&self, x: f32, y: f32) -> Option<usize> {
+        if self.pw.x < PREVIEW - 1.0 {
+            return None;
+        }
+        self.pane_hits.borrow().iter().find(|(r, _)| r.contains(x, y)).map(|(_, i)| *i)
     }
 
     /// Drag the pin at row `from` onto row `to`, if that's a pin too.
@@ -1809,9 +2163,23 @@ impl App {
             }
             return;
         }
+        if let Some(i) = self.pane_press.take() {
+            if self.pane_hit(x, y) == Some(i) {
+                self.run_pane_action(i);
+            }
+            return;
+        }
+        // One click selects; a second within the double-click time opens.
         if let Some((_, _, row)) = self.press.take() {
             if self.row_at(x, y) == Some(row) {
-                self.activate(false, false);
+                let limit = unsafe { GetDoubleClickTime() } as u128;
+                let double = self.last_click.is_some_and(|(t, r)| r == row && t.elapsed().as_millis() <= limit);
+                if double {
+                    self.last_click = None;
+                    self.activate(false, false);
+                } else {
+                    self.last_click = Some((Instant::now(), row));
+                }
             }
         }
     }
@@ -1848,12 +2216,14 @@ impl App {
         let dt = self.anim_last.map(|t| (now - t).as_secs_f32()).unwrap_or(1.0 / 120.0).min(1.0 / 30.0);
         let mut moving = false;
         let animate = self.cfg.animations;
-        for s in [&mut self.height, &mut self.sel_y, &mut self.opacity, &mut self.zoom, &mut self.pw, &mut self.menu_fade] {
+        for s in [&mut self.height, &mut self.sel_y, &mut self.opacity, &mut self.zoom, &mut self.pw, &mut self.menu_fade, &mut self.pane_fade] {
             if !animate {
                 s.snap(s.target);
             }
             moving |= s.step(dt);
         }
+        // Snow keeps falling for as long as the window is open.
+        moving |= self.cfg.christmas;
         self.render();
         if crate::trace() {
             let ms = now.elapsed().as_secs_f64() * 1e3;
@@ -1924,6 +2294,7 @@ impl App {
             crate::log(format!("render failed: {e}; recreating device"));
             self.gfx = Gfx::new(self.hwnd, self.win.2, self.win.3).ok();
             self.icons.clear();
+            self.previews.clear();
             return;
         }
         self.gfx = Some(gfx);
@@ -1938,6 +2309,7 @@ impl App {
     fn draw(&self, g: &Gfx, shape: Rect, missing: &mut Vec<(String, String)>) {
         let th = &self.theme;
         let w = self.panel_w();
+        let full = self.total_w();
         let opacity = self.opacity.x.clamp(0.0, 1.0);
         let fade = opacity < 0.999;
         if fade {
@@ -1947,11 +2319,14 @@ impl App {
             g.set_transform(self.zoom.x, shape.x + shape.w / 2.0, shape.y);
         }
         g.push_clip(shape);
+        if self.cfg.christmas {
+            self.draw_snow(g, shape);
+        }
 
         // Search bar.
         g.text(&sources::G_SEARCH.to_string(), &g.fonts.glyph, Rect::new(M + 12.0, M, 34.0, BAR), th.faint);
         let tx = M + 52.0;
-        let tw = w - 52.0 - 110.0;
+        let tw = full - 52.0 - 110.0;
         if self.edit.text.is_empty() {
             let placeholder = if self.settings_page { "Filter settings" } else { "Search apps, files and settings" };
             g.text(placeholder, &g.fonts.query, Rect::new(tx, M, tw, BAR), th.faint);
@@ -1978,11 +2353,11 @@ impl App {
             Mode::Recent => "? for tips",
             _ => "",
         };
-        g.text(status, &g.fonts.hint, Rect::new(M + w - 130.0, M, 112.0, BAR), th.faint);
+        g.text(status, &g.fonts.hint, Rect::new(M + full - 130.0, M, 112.0, BAR), th.faint);
 
         let n = self.visible_rows();
         if n > 0 {
-            g.hline(M + 16.0, M + w - 16.0, M + BAR, th.line);
+            g.hline(M + 16.0, M + full - 16.0, M + BAR, th.line);
             if self.header_h() > 0.0 {
                 let pinned = self.items.iter().filter(|i| self.history.pinned(&i.key)).count();
                 let header = match self.mode {
@@ -1998,6 +2373,10 @@ impl App {
             for vi in 0..n {
                 let i = self.scroll + vi;
                 let Some(it) = self.items.get(i) else { break };
+                if self.hover_row == Some(i) && i != self.sel && self.menu.is_none() {
+                    let c = if th.dark { Color::rgba(1.0, 1.0, 1.0, 0.05) } else { Color::rgba(0.0, 0.0, 0.0, 0.04) };
+                    g.fill_round(Rect::new(M + 8.0, top + vi as f32 * ROW, w - 16.0, ROW), 12.0 * th.round, c);
+                }
                 self.draw_row(g, it, i == self.sel, top + vi as f32 * ROW, w, missing);
             }
             if let Some((_, thumb)) = self.scrollbar() {
@@ -2007,7 +2386,14 @@ impl App {
         }
 
         if self.pw.x > 1.0 {
-            self.draw_preview(g, M + w, shape.h);
+            if self.preview_on {
+                self.pane_hits.borrow_mut().clear();
+                self.draw_preview(g, M + w, M + BAR, shape.h - BAR);
+            } else {
+                self.draw_details(g, M + w, shape.h);
+            }
+        } else {
+            self.pane_hits.borrow_mut().clear();
         }
 
         g.pop_clip();
@@ -2015,6 +2401,34 @@ impl App {
         g.reset_transform();
         if fade {
             g.pop_layer();
+        }
+    }
+
+    /// Christmas mode: snow drifting down behind the text. Each flake's place
+    /// follows from its number and the time, so there's nothing to keep track of.
+    fn draw_snow(&self, g: &Gfx, shape: Rect) {
+        const FLAKES: u32 = 120;
+        let t = self.snow_start.elapsed().as_secs_f64();
+        // Fall through the tallest the panel gets, so resizing doesn't move them.
+        let fall = self.max_inner_h(self.rows_cap as f32) as f64 + 12.0;
+        for i in 0..FLAKES {
+            // Steady pseudo-random numbers in 0..1 for this flake.
+            let rnd = |k: u32| {
+                let mut h = (i * 7 + k + 1).wrapping_mul(0x9E37_79B9);
+                h = (h ^ (h >> 16)).wrapping_mul(0x85EB_CA6B);
+                h ^= h >> 13;
+                (h & 0xFFFF) as f64 / 65536.0
+            };
+            // Bigger flakes look nearer: they fall faster and show more.
+            let near = rnd(0);
+            let r = (0.9 + 1.7 * near) as f32;
+            let y = (rnd(1) * fall + t * (16.0 + 30.0 * near)) % fall - 6.0;
+            let sway = (t * (0.5 + 0.7 * rnd(2)) + rnd(3) * 6.283).sin() * (4.0 + 8.0 * rnd(4));
+            let x = rnd(5) * shape.w as f64 + sway;
+            let a = (0.22 + 0.45 * near) as f32;
+            // White on dark; an icy blue on the light theme, where white vanishes.
+            let c = if self.theme.dark { Color::rgba(1.0, 1.0, 1.0, a) } else { Color::rgba(0.36, 0.58, 0.86, a) };
+            g.fill_round(Rect::new(shape.x + x as f32 - r, shape.y + y as f32 - r, 2.0 * r, 2.0 * r), r, c);
         }
     }
 
@@ -2038,7 +2452,8 @@ impl App {
         }
 
         let x = M + 64.0;
-        let hint_w = 120.0;
+        // The details pane says what a row is; the list drops its hint column.
+        let hint_w = if self.pw.x > 1.0 { 0.0 } else { 120.0 };
         let title_w = w - 64.0 - 18.0 - hint_w;
         let confirming = self.confirm_key.as_deref() == Some(it.key.as_str()) && it.confirm;
         let subtitle = if confirming {
@@ -2064,25 +2479,187 @@ impl App {
             (true, true) => (format!("{}  \u{21B5}", it.verb()), th.sub),
             (true, false) => (it.kind.label().to_string(), th.faint),
         };
-        g.text(&hint, &g.fonts.hint, Rect::new(M + w - 18.0 - hint_w, y, hint_w, ROW), colour);
+        if hint_w > 0.0 {
+            g.text(&hint, &g.fonts.hint, Rect::new(M + w - 18.0 - hint_w, y, hint_w, ROW), colour);
+        }
     }
 
-    fn draw_preview(&self, g: &Gfx, x0: f32, h: f32) {
+    /// The details pane, Fluent Search style: a big icon, the name, a few
+    /// facts about it and everything that can be done to it.
+    fn draw_details(&self, g: &Gfx, x0: f32, h: f32) {
+        let th = &self.theme;
+        let mut hits = self.pane_hits.borrow_mut();
+        hits.clear();
+        let Some(it) = self.shown.as_ref().or_else(|| self.items.get(self.sel)) else { return };
+        // Buttons only act on what's shown once it's the selected row.
+        let live = self.shown_is_selected();
+        let white = |a: f32| Color::rgba(1.0, 1.0, 1.0, a);
+        let black = |a: f32| Color::rgba(0.0, 0.0, 0.0, a);
+        let top = M + BAR + PAD;
+        let bottom = M + h - PAD;
+        g.push_clip(Rect::new(x0, M + BAR, self.pw.x, h - BAR));
+        let card = Rect::new(x0 + 2.0, top + 2.0, PREVIEW - 10.0, (bottom - top - 4.0).max(0.0));
+        let (bg, rim, hover) = if th.dark { (white(0.045), white(0.07), white(0.08)) } else { (white(0.55), black(0.06), black(0.05)) };
+        g.fill_round(card, 14.0 * th.round, bg);
+        g.stroke_round(card, 14.0 * th.round, rim);
+        let cx = card.x + 16.0;
+        let cw = card.w - 32.0;
+        // Switching rows: the new content fades in and settles into place.
+        let t = self.pane_fade.x.clamp(0.0, 1.0);
+        let fading = t < 0.999;
+        if fading {
+            g.push_opacity(t);
+        }
+        let mut y = card.y + 14.0 + (1.0 - t) * 8.0;
+
+        // Icon, or the file's thumbnail when it has one.
+        let dpath = Self::detail_path(it);
+        let pv = dpath.as_ref().and_then(|p| self.previews.get(p));
+        let hero = 60.0;
+        let hr = Rect::new(card.x + (card.w - hero) / 2.0, y, hero, hero);
+        match pv.and_then(|p| p.bmp.as_ref()) {
+            Some((bmp, bw, bh)) => {
+                let (bw, bh) = (*bw as f32 / self.scale, *bh as f32 / self.scale);
+                let k = (hero / bw).min(hero / bh);
+                let (dw, dh) = (bw * k, bh * k);
+                g.bitmap(bmp, Rect::new(hr.x + (hero - dw) / 2.0, hr.y + (hero - dh) / 2.0, dw, dh), 1.0);
+            }
+            None => match &it.icon {
+                Icon::Shell(p) => {
+                    if let Some(Some(b)) = self.icons.get(&icon_key(p)) {
+                        let s = 48.0;
+                        g.bitmap(b, Rect::new(hr.x + (hero - s) / 2.0, hr.y + (hero - s) / 2.0, s, s), 1.0);
+                    }
+                }
+                Icon::Glyph(c) => {
+                    g.fill_round(hr, 18.0 * th.round, th.accent.alpha(0.20));
+                    g.text(&c.to_string(), &g.fonts.glyph_big, hr, th.text);
+                }
+                Icon::None => {}
+            },
+        }
+        y += hero + 8.0;
+
+        // Name, up to two lines.
+        let title_h = g
+            .layout(&it.title, &g.fonts.detail_title, cw, 44.0)
+            .map(|l| layout_height(&l).min(44.0))
+            .unwrap_or(22.0);
+        g.text(&it.title, &g.fonts.detail_title, Rect::new(cx, y, cw, title_h + 2.0), th.text);
+        y += title_h + 8.0;
+
+        // Chips: what kind of thing it is, and its extension.
+        let mut chips: Vec<String> = Vec::new();
+        let kind = it.kind.label();
+        if !kind.is_empty() {
+            chips.push(kind.to_string());
+        }
+        if it.kind == Kind::File {
+            if let Some(ext) = dpath.as_deref().and_then(|p| std::path::Path::new(p).extension()) {
+                chips.push(format!(".{}", ext.to_string_lossy().to_lowercase()));
+            }
+        }
+        if !chips.is_empty() {
+            let widths: Vec<f32> = chips
+                .iter()
+                .map(|c| g.layout(c, &g.fonts.subtitle, 200.0, 22.0).map(|l| layout_width(&l)).unwrap_or(40.0) + 20.0)
+                .collect();
+            let total = widths.iter().sum::<f32>() + 6.0 * (chips.len() - 1) as f32;
+            let mut x = card.x + (card.w - total) / 2.0;
+            for (c, w) in chips.iter().zip(&widths) {
+                let r = Rect::new(x, y, *w, 22.0);
+                g.fill_round(r, 11.0 * th.round, hover);
+                g.text(c, &g.fonts.subtitle, Rect::new(x + 10.0, y, *w - 10.0, 22.0), th.sub);
+                x += w + 6.0;
+            }
+            y += 22.0 + 10.0;
+        }
+
+        // Facts.
+        let mut info: Vec<(&str, String)> = Vec::new();
+        if let Action::Window(_) = it.action {
+            if let Some(p) = &dpath {
+                info.push(("Program", platform::file_name(p).to_string()));
+            }
+        }
+        if let Some(p) = &dpath {
+            if it.path.is_some() {
+                info.push(("Location", platform::pretty_path(platform::parent_dir(p))));
+            }
+        } else if !it.subtitle.is_empty() {
+            info.push(("Details", it.subtitle.clone()));
+        }
+        if let Some(p) = pv.map(|p| &p.data) {
+            if p.dir {
+                info.push(("Contents", format!("{} items", p.child_count)));
+            } else if let Some(sz) = p.size {
+                if it.path.is_some() {
+                    info.push(("Size", human_size(sz)));
+                }
+            }
+            if let Some(m) = &p.modified {
+                if it.path.is_some() {
+                    info.push(("Modified", m.clone()));
+                }
+            }
+        }
+        for (label, value) in &info {
+            g.text(label, &g.fonts.body, Rect::new(cx, y, 70.0, 18.0), th.faint);
+            g.text(value, &g.fonts.body, Rect::new(cx + 74.0, y, cw - 74.0, 18.0), th.sub);
+            y += 20.0;
+        }
+        if !info.is_empty() {
+            y += 8.0;
+        }
+
+        // Actions: the first is what Enter does.
+        for (i, (act, glyph, label, _)) in self.pane_actions(it).iter().enumerate() {
+            let asking = *act == Act::Uninstall && self.uninstall_ask.is_some();
+            if y + ACT_ROW > card.y + card.h - 8.0 {
+                break;
+            }
+            let r = Rect::new(card.x + 8.0, y, card.w - 16.0, ACT_ROW);
+            let primary = i == 0;
+            let hovered = live && self.pane_hover == Some(i);
+            if primary {
+                g.fill_round(r, 8.0 * th.round, th.accent.alpha(if hovered { 1.0 } else { 0.85 }));
+            } else if asking {
+                g.fill_round(r, 8.0 * th.round, danger());
+            } else if hovered {
+                g.fill_round(r, 8.0 * th.round, hover);
+            }
+            let (fg, faint) = if primary || asking { (white(1.0), white(0.75)) } else { (th.text, th.faint) };
+            g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 6.0, y, 26.0, ACT_ROW), if primary || hovered || asking { fg } else { th.sub });
+            g.text(label.as_ref(), &g.fonts.menu, Rect::new(r.x + 40.0, y, r.w - 40.0 - if asking { 10.0 } else { 74.0 }, ACT_ROW), fg);
+            let hint = if primary { "Enter".to_string() } else if i < 9 && !asking { format!("Ctrl+{}", i + 1) } else { String::new() };
+            g.text(&hint, &g.fonts.hint, Rect::new(r.x + r.w - 82.0, y, 72.0, ACT_ROW), faint);
+            if live {
+                hits.push((r, i));
+            }
+            y += ACT_ROW;
+        }
+        if fading {
+            g.pop_layer();
+        }
+        g.pop_clip();
+    }
+
+    fn draw_preview(&self, g: &Gfx, x0: f32, top: f32, h: f32) {
         let th = &self.theme;
         let pw = self.pw.x;
-        g.push_clip(Rect::new(x0, M, pw, h));
-        g.vline(x0, M + 14.0, M + h - 14.0, th.line);
+        g.push_clip(Rect::new(x0, top, pw, h));
+        g.vline(x0, top + 14.0, top + h - 14.0, th.line);
         let x = x0 + 20.0;
         let cw = PREVIEW - 40.0;
-        let Some(pv) = &self.preview else {
+        let Some(pv) = self.shown_preview() else {
             let msg = if self.preview_req.is_some() { "" } else { "No preview" };
-            g.text(msg, &g.fonts.hint, Rect::new(x, M, cw, h), th.faint);
+            g.text(msg, &g.fonts.hint, Rect::new(x, top, cw, h), th.faint);
             g.pop_clip();
             return;
         };
         let p = &pv.data;
         let info_h = 112.0;
-        let area = Rect::new(x, M + 18.0, cw, (h - info_h - 30.0).max(40.0));
+        let area = Rect::new(x, top + 18.0, cw, (h - info_h - 30.0).max(40.0));
 
         if !p.lines.is_empty() {
             g.fill_round(area, 10.0 * th.round, if th.dark { Color::rgba(0.0, 0.0, 0.0, 0.22) } else { Color::rgba(1.0, 1.0, 1.0, 0.45) });
@@ -2111,7 +2688,7 @@ impl App {
             g.bitmap(bmp, r, 1.0);
         }
 
-        let iy = M + h - info_h;
+        let iy = top + h - info_h;
         let name = platform::file_name(&p.path);
         g.text(name, &g.fonts.preview_title, Rect::new(x, iy, cw, 24.0), th.text);
         let mut meta = Vec::new();
@@ -2184,6 +2761,9 @@ impl App {
             m if m == crate::files::WM_FILES_DONE => self.on_files(),
             m if m == crate::shell::WM_SHELL_DONE => self.on_shell(),
             update::WM_UPDATE => self.on_update(),
+            // A held key repeats: that must not run an action over and over, or
+            // answer Uninstall's question.
+            WM_KEYDOWN if lp.0 & (1 << 30) != 0 && self.repeat_blocked(wp.0 as u16) => {}
             WM_KEYDOWN => {
                 if !self.key_down(wp.0 as u16) {
                     return None;
@@ -2206,6 +2786,13 @@ impl App {
                     self.hide();
                 }
             }
+            WM_TIMER if wp.0 == TIMER_PANE => {
+                if self.shown_is_selected() {
+                    unsafe { KillTimer(Some(self.hwnd), TIMER_PANE).ok() };
+                } else {
+                    self.show_selected();
+                }
+            }
             WM_TIMER if wp.0 == TIMER_CARET => {
                 self.caret_on = !self.caret_on;
                 self.kick();
@@ -2219,6 +2806,11 @@ impl App {
         }
         Some(LRESULT(0))
     }
+}
+
+/// The red behind a question that can't be undone.
+fn danger() -> Color {
+    Color::rgba(0.78, 0.18, 0.20, 0.95)
 }
 
 /// The next of the row counts offered in settings, wrapping around.
@@ -2240,4 +2832,14 @@ fn human_size(b: u64) -> String {
     } else {
         format!("{v:.1} {}", U[i])
     }
+}
+
+/// The words a web search row searches for: the query, without a `g ` prefix.
+fn web_query(q: &str, cfg: &Config) -> String {
+    if let Some((key, rest)) = q.split_once(' ') {
+        if cfg.web.iter().any(|w| w.key.eq_ignore_ascii_case(key)) && !rest.trim().is_empty() {
+            return rest.trim().to_string();
+        }
+    }
+    q.trim().to_string()
 }

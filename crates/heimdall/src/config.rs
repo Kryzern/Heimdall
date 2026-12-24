@@ -27,6 +27,8 @@ pub struct Config {
     pub corners: String,
     /// Animate opening, resizing and moving the selection.
     pub animations: bool,
+    /// Christmas mode: snow falls over the panel while it's open.
+    pub christmas: bool,
     /// Left out of file search: drives ("D:"), folders ("C:\Windows") or
     /// folder names anywhere ("node_modules").
     pub exclude: Vec<String>,
@@ -50,7 +52,19 @@ pub struct Config {
     pub updates: String,
     /// Show an icon in the notification area.
     pub tray: bool,
+    /// Key of the web search offered as the last row of every search.
+    pub default_web: String,
+    /// Words that open a site, file, folder or app: `insta` opens Instagram.
+    pub shortcuts: Vec<Shortcut>,
     pub web: Vec<WebSearch>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Shortcut {
+    /// The word to type.
+    pub key: String,
+    /// A website (`instagram.com`, `https://...`) or a file, folder or app path.
+    pub target: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,8 +88,9 @@ impl Default for Config {
             shadow: "normal".into(),
             corners: "round".into(),
             animations: true,
+            christmas: false,
             exclude: Vec::new(),
-            width: 680.0,
+            width: 860.0,
             max_results: 8,
             max_recent: 8,
             show_recent: true,
@@ -83,8 +98,12 @@ impl Default for Config {
             close_on_copy: false,
             notes: String::new(),
             start_with_windows: true,
-            updates: "auto".into(),
+            // This build is a fork: automatic updates would install the official
+            // build over it.
+            updates: "off".into(),
             tray: true,
+            default_web: "ddg".into(),
+            shortcuts: Vec::new(),
             web: vec![
                 web("g", "Google", "https://www.google.com/search?q={q}"),
                 web("ddg", "DuckDuckGo", "https://duckduckgo.com/?q={q}"),
@@ -109,6 +128,7 @@ const HEADER: &str = "\
 # shadow       \"normal\" | \"soft\" | \"off\"
 # corners      \"round\" | \"windows\" (like Windows 11) | \"square\"
 # animations   false makes everything appear instantly
+# christmas    true makes it snow in the search window
 # max_results  results shown at once while searching (3 to 14)
 # max_recent   pinned and recent items shown when the search box is empty (3 to 14)
 # exclude      left out of file search: drives, folders or folder names anywhere,
@@ -118,6 +138,10 @@ const HEADER: &str = "\
 # clear_on_close  open with an empty search box instead of the last search
 # close_on_copy   close Heimdall after copying a path (Ctrl+C or Copy path)
 # notes        Markdown file that `note ...` appends to, e.g. 'D:\\Vault\\Inbox.md'
+# default_web  key of the web search offered under every search, e.g. \"ddg\" or \"g\"
+# [[shortcuts]] a word that opens a site, file, folder or app, e.g.
+#              key = \"insta\" and target = \"https://instagram.com\".
+#              Or type `shortcut insta instagram.com` in Heimdall.
 # [[web]]      prefix searches: type `g rust lifetimes`
 
 ";
