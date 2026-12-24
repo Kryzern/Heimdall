@@ -54,6 +54,15 @@ fn run_async(task: Task) {
     }
 }
 
+/// Start an app's uninstaller without blocking the UI thread.
+pub fn uninstall_async(u: crate::uninstall::Uninstall) {
+    run_async(Box::new(move || {
+        if !crate::uninstall::run(&u) {
+            crate::log(format!("uninstall didn't start: {} ({} {})", u.name, u.target, u.args));
+        }
+    }));
+}
+
 /// Open Explorer with the item selected, brought to the front.
 pub fn reveal_async(path: &str) {
     let p = path.to_string();

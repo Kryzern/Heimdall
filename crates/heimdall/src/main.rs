@@ -16,6 +16,7 @@ mod menu;
 mod platform;
 mod shell;
 mod sources;
+mod uninstall;
 mod update;
 mod winkey;
 

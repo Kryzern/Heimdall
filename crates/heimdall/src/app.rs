@@ -36,8 +36,8 @@ const PAD: f32 = 6.0;
 const HEADER: f32 = 26.0;
 const PREVIEW: f32 = 320.0;
 /// The details pane needs this much height for its icon, info and actions.
-const PANE_MIN_H: f32 = 450.0;
-const ACT_ROW: f32 = 34.0;
+const PANE_MIN_H: f32 = 600.0;
+const ACT_ROW: f32 = 30.0;
 /// How far down the screen the window opens (0 = top, 0.5 = middle).
 const TOP_FRACTION: f32 = 0.28;
 const RADIUS: f32 = 22.0;
@@ -80,6 +80,8 @@ enum Act {
     /// Search the query with the n-th of the configured web searches.
     Web(usize),
     RemoveShortcut,
+    /// Asks once more before it runs the app's uninstaller.
+    Uninstall,
 }
 
 /// (action, glyph, label, shortcut hint)
@@ -251,6 +253,8 @@ pub struct App {
     indexer_stale: bool,
     user_moved: bool,
     confirm_key: Option<String>,
+    /// The app whose Uninstall was picked once, and when.
+    uninstall_ask: Option<(String, Instant)>,
     qid: u64,
     files_pending: bool,
 
@@ -367,6 +371,7 @@ impl App {
             indexer_stale: false,
             user_moved: false,
             confirm_key: None,
+            uninstall_ask: None,
             qid: 0,
             files_pending: false,
             apps: Vec::new(),
@@ -554,6 +559,9 @@ impl App {
         let work = mon.work;
         let x = work.left + ((work.right - work.left) - ((w + 2.0 * M) * s) as i32) / 2;
         let y = work.top + ((work.bottom - work.top) as f32 * TOP_FRACTION) as i32 - (M * s) as i32;
+        // On a short screen, open higher rather than run off the bottom.
+        let lowest = work.bottom - ((self.max_inner_h(rows) + M + 8.0) * s) as i32;
+        let y = y.min(lowest).max(work.top - (M * s) as i32);
         self.win = (x, y, ww as u32, wh as u32);
 
         // Capture what is behind us while we are still hidden.
@@ -776,6 +784,7 @@ impl App {
         self.qid += 1;
         self.menu = None;
         self.confirm_key = None;
+        self.uninstall_ask = None;
         self.user_moved = false;
         let q = self.edit.text.clone();
         if self.settings_page {
@@ -1109,6 +1118,9 @@ impl App {
 
     fn load_preview(&mut self) {
         self.pane_hover = None;
+        if !self.shown_is_selected() {
+            self.uninstall_ask = None;
+        }
         if self.pw.target <= 0.0 {
             return;
         }
@@ -1529,6 +1541,29 @@ impl App {
         }
     }
 
+    fn uninstaller(&self, it: &Item) -> Option<&crate::uninstall::Uninstall> {
+        let id = it.key.strip_prefix("a:")?;
+        self.apps.iter().find(|a| a.id.to_lowercase() == id)?.uninstall.as_ref()
+    }
+
+    /// Uninstall was picked: ask the first time, run it the second. A quick
+    /// second press is a double-click, not an answer.
+    fn uninstall(&mut self, it: &Item) {
+        let limit = unsafe { GetDoubleClickTime() } as u128;
+        let sure = self.uninstall_ask.as_ref().is_some_and(|(k, t)| *k == it.key && t.elapsed().as_millis() > limit);
+        if !sure {
+            self.uninstall_ask = Some((it.key.clone(), Instant::now()));
+            return;
+        }
+        self.uninstall_ask = None;
+        if let Some(u) = self.uninstaller(it).cloned() {
+            actions::uninstall_async(u);
+            // Look at what's installed again on the next open.
+            self.apps_at = None;
+            self.hide();
+        }
+    }
+
     /// What can be done to a row, `None` rows being separators.
     fn menu_rows(&self, it: &Item) -> Option<Vec<Option<MenuRow>>> {
         let mut rows: Vec<Option<MenuRow>> = Vec::new();
@@ -1585,6 +1620,13 @@ impl App {
             }
             _ => return None,
         }
+        if let Some(u) = self.uninstaller(it) {
+            let asked = self.uninstall_ask.as_ref().is_some_and(|(k, _)| *k == it.key);
+            // Name what goes: it can be a bigger program this app is part of.
+            let label = if asked { format!("Confirm: uninstall {}", u.name).into() } else { "Uninstall".into() };
+            rows.push(None);
+            rows.push(Some((Act::Uninstall, G_KILL, label, "")));
+        }
         if it.key.starts_with("s:") {
             rows.push(None);
             rows.push(Some((Act::RemoveShortcut, G_KILL, ("Remove shortcut").into(), "")));
@@ -1594,6 +1636,7 @@ impl App {
 
     fn close_menu(&mut self) {
         if self.menu.take().is_some() {
+            self.uninstall_ask = None;
             self.kick();
         }
     }
@@ -1637,6 +1680,12 @@ impl App {
         let Some(m) = self.menu.take() else { return };
         if let Some(Some((act, ..))) = m.rows.get(i) {
             self.run_act(*act, &m.item);
+            // Uninstall asks in place: keep the menu up with the question.
+            if self.visible && *act == Act::Uninstall {
+                if let Some(rows) = self.menu_rows(&m.item) {
+                    self.menu = Some(ActionMenu { rows, ..m });
+                }
+            }
         }
         self.kick();
     }
@@ -1728,6 +1777,7 @@ impl App {
                     self.hide();
                 }
             }
+            Act::Uninstall => self.uninstall(it),
             Act::RemoveShortcut => {
                 if let Some(key) = it.key.strip_prefix("s:") {
                     self.remove_shortcut(key);
@@ -1765,17 +1815,21 @@ impl App {
         g.stroke_round(r, 13.0 * th.round, rim);
         let mut y = r.y + MENU_PAD;
         for (i, row) in m.rows.iter().enumerate() {
-            let Some((_, glyph, label, hint)) = row else {
+            let Some((act, glyph, label, hint)) = row else {
                 g.hline(r.x + 14.0, r.x + r.w - 14.0, y + MENU_SEP / 2.0, th.line);
                 y += MENU_SEP;
                 continue;
             };
             let selected = i == m.sel;
-            if selected {
+            let asking = *act == Act::Uninstall && self.uninstall_ask.is_some();
+            if asking {
+                g.fill_round(Rect::new(r.x + 6.0, y, r.w - 12.0, MENU_ROW), 8.0 * th.round, danger());
+            } else if selected {
                 g.fill_round(Rect::new(r.x + 6.0, y, r.w - 12.0, MENU_ROW), 8.0 * th.round, hover);
             }
-            g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 12.0, y, 26.0, MENU_ROW), if selected { th.text } else { th.sub });
-            g.text(label.as_ref(), &g.fonts.menu, Rect::new(r.x + 44.0, y, r.w - 44.0 - 96.0, MENU_ROW), th.text);
+            g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 12.0, y, 26.0, MENU_ROW), if asking { white } else if selected { th.text } else { th.sub });
+            let room = if hint.is_empty() { 14.0 } else { 96.0 };
+            g.text(label.as_ref(), &g.fonts.menu, Rect::new(r.x + 44.0, y, r.w - 44.0 - room, MENU_ROW), if asking { white } else { th.text });
             g.text(hint, &g.fonts.hint, Rect::new(r.x + r.w - 14.0 - 96.0, y, 96.0, MENU_ROW), th.faint);
             y += MENU_ROW;
         }
@@ -1927,6 +1981,11 @@ impl App {
             self.kick();
         }
         true
+    }
+
+    fn repeat_blocked(&self, vk: u16) -> bool {
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+        (ctrl && (0x31..=0x39).contains(&vk)) || (self.menu.is_some() && vk == VK_RETURN.0)
     }
 
     fn char_in(&mut self, c: char) {
@@ -2440,12 +2499,12 @@ impl App {
         if fading {
             g.push_opacity(t);
         }
-        let mut y = card.y + 18.0 + (1.0 - t) * 8.0;
+        let mut y = card.y + 14.0 + (1.0 - t) * 8.0;
 
         // Icon, or the file's thumbnail when it has one.
         let dpath = Self::detail_path(it);
         let pv = dpath.as_ref().and_then(|p| self.previews.get(p));
-        let hero = 72.0;
+        let hero = 60.0;
         let hr = Rect::new(card.x + (card.w - hero) / 2.0, y, hero, hero);
         match pv.and_then(|p| p.bmp.as_ref()) {
             Some((bmp, bw, bh)) => {
@@ -2457,7 +2516,7 @@ impl App {
             None => match &it.icon {
                 Icon::Shell(p) => {
                     if let Some(Some(b)) = self.icons.get(&icon_key(p)) {
-                        let s = 56.0;
+                        let s = 48.0;
                         g.bitmap(b, Rect::new(hr.x + (hero - s) / 2.0, hr.y + (hero - s) / 2.0, s, s), 1.0);
                     }
                 }
@@ -2468,7 +2527,7 @@ impl App {
                 Icon::None => {}
             },
         }
-        y += hero + 12.0;
+        y += hero + 8.0;
 
         // Name, up to two lines.
         let title_h = g
@@ -2476,7 +2535,7 @@ impl App {
             .map(|l| layout_height(&l).min(44.0))
             .unwrap_or(22.0);
         g.text(&it.title, &g.fonts.detail_title, Rect::new(cx, y, cw, title_h + 2.0), th.text);
-        y += title_h + 10.0;
+        y += title_h + 8.0;
 
         // Chips: what kind of thing it is, and its extension.
         let mut chips: Vec<String> = Vec::new();
@@ -2502,7 +2561,7 @@ impl App {
                 g.text(c, &g.fonts.subtitle, Rect::new(x + 10.0, y, *w - 10.0, 22.0), th.sub);
                 x += w + 6.0;
             }
-            y += 22.0 + 14.0;
+            y += 22.0 + 10.0;
         }
 
         // Facts.
@@ -2539,11 +2598,12 @@ impl App {
             y += 20.0;
         }
         if !info.is_empty() {
-            y += 12.0;
+            y += 8.0;
         }
 
         // Actions: the first is what Enter does.
-        for (i, (_, glyph, label, _)) in self.pane_actions(it).iter().enumerate() {
+        for (i, (act, glyph, label, _)) in self.pane_actions(it).iter().enumerate() {
+            let asking = *act == Act::Uninstall && self.uninstall_ask.is_some();
             if y + ACT_ROW > card.y + card.h - 8.0 {
                 break;
             }
@@ -2552,18 +2612,20 @@ impl App {
             let hovered = live && self.pane_hover == Some(i);
             if primary {
                 g.fill_round(r, 8.0 * th.round, th.accent.alpha(if hovered { 1.0 } else { 0.85 }));
+            } else if asking {
+                g.fill_round(r, 8.0 * th.round, danger());
             } else if hovered {
                 g.fill_round(r, 8.0 * th.round, hover);
             }
-            let (fg, faint) = if primary { (white(1.0), white(0.75)) } else { (th.text, th.faint) };
-            g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 6.0, y, 26.0, ACT_ROW), if primary || hovered { fg } else { th.sub });
-            g.text(label.as_ref(), &g.fonts.menu, Rect::new(r.x + 40.0, y, r.w - 40.0 - 74.0, ACT_ROW), fg);
-            let hint = if primary { "Enter".to_string() } else if i < 9 { format!("Ctrl+{}", i + 1) } else { String::new() };
+            let (fg, faint) = if primary || asking { (white(1.0), white(0.75)) } else { (th.text, th.faint) };
+            g.text(&glyph.to_string(), &g.fonts.menu_glyph, Rect::new(r.x + 6.0, y, 26.0, ACT_ROW), if primary || hovered || asking { fg } else { th.sub });
+            g.text(label.as_ref(), &g.fonts.menu, Rect::new(r.x + 40.0, y, r.w - 40.0 - if asking { 10.0 } else { 74.0 }, ACT_ROW), fg);
+            let hint = if primary { "Enter".to_string() } else if i < 9 && !asking { format!("Ctrl+{}", i + 1) } else { String::new() };
             g.text(&hint, &g.fonts.hint, Rect::new(r.x + r.w - 82.0, y, 72.0, ACT_ROW), faint);
             if live {
                 hits.push((r, i));
             }
-            y += ACT_ROW + 2.0;
+            y += ACT_ROW;
         }
         if fading {
             g.pop_layer();
@@ -2688,6 +2750,9 @@ impl App {
             m if m == crate::files::WM_FILES_DONE => self.on_files(),
             m if m == crate::shell::WM_SHELL_DONE => self.on_shell(),
             update::WM_UPDATE => self.on_update(),
+            // A held key repeats: that must not run an action over and over, or
+            // answer Uninstall's question.
+            WM_KEYDOWN if lp.0 & (1 << 30) != 0 && self.repeat_blocked(wp.0 as u16) => {}
             WM_KEYDOWN => {
                 if !self.key_down(wp.0 as u16) {
                     return None;
@@ -2730,6 +2795,11 @@ impl App {
         }
         Some(LRESULT(0))
     }
+}
+
+/// The red behind a question that can't be undone.
+fn danger() -> Color {
+    Color::rgba(0.78, 0.18, 0.20, 0.95)
 }
 
 /// The next of the row counts offered in settings, wrapping around.
